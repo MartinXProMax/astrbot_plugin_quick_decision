@@ -15,8 +15,9 @@ from astrbot.api import logger
 
 from .models import BufferedMessage, DecisionResult, SessionProfile
 
-# 合并一轮决策内的多次日志变更后再写盘。
-LOG_FLUSH_DELAY = 1.0
+# 合并这段时间内的日志变更再整份写盘；每条消息都会改日志，间隔太短会持续重写整个文件。
+# 卸载时立即写入，进程被强杀时最多丢这么久的日志。
+LOG_FLUSH_DELAY = 30.0
 
 
 def _skip_key(row: dict) -> tuple | None:

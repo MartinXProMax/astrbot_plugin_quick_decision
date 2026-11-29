@@ -942,6 +942,7 @@ def _make_plugin(tmp: str, *, config=None, conv_mgr=None):
     plugin._silence_task = None
     plugin._post_tasks = set()
     plugin._proactive_tasks = set()
+    plugin._closed = False
     plugin._generate_calls: list = []
     plugin._send_calls: list = []
     return plugin, main_mod
@@ -1734,6 +1735,17 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
             return await original(*a, **k)
 
         return gate, patch.object(self.main_mod, "run_tools", gated)
+
+    async def test_unload_releases_messages_queued_behind_a_reply(self) -> None:
+        umo = "aiocqhttp:GroupMessage:unload"
+        runtime = await self._start_official_reply(umo)
+        queued = FakeEvent(umo=umo, text="还在吗", message_id="q", timestamp=11)
+        task = await self._queue(queued)
+        # 卸载后发送钩子和超时检查都不会再来，排队的消息要立刻放行，交还官方默认流程。
+        await self.plugin.terminate()
+        self.assertIsNone(await asyncio.wait_for(task, timeout=1))
+        self.assertFalse(queued.is_stopped())
+        self.assertIsNone(runtime.pending_pipeline)
 
     async def test_queued_mention_after_other_message_still_bypasses_cooldown(self) -> None:
         for wake_only in (False, True):

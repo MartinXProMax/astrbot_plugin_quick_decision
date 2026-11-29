@@ -761,10 +761,11 @@ def load_questions(value, *, strict=False):
     if isinstance(value, str) and value.strip():
         try:
             decoded = json.loads(value)
-            if isinstance(decoded, (dict, list)):
-                value = decoded
-        except ValueError:
-            pass
+        except ValueError as exc:
+            # 与格式正确、内容无效的配置一样不猜测：不加载问题，由警告提示修复。
+            return [], f"判断问题 JSON 无效：{exc}"
+        if isinstance(decoded, (dict, list)):
+            value = decoded
     if isinstance(value, dict) and "version" in value:
         if (
             type(value.get("version")) is not int

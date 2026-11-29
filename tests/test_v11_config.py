@@ -197,8 +197,14 @@ class DecisionConfigTests(unittest.TestCase):
         self.assertIsNotNone(warning)
         self.assertIn("回退到默认长短问题", warning or "")
         self.assertEqual([item.id for item in questions], ["length"])
+        # 插件读取的配置写坏时与内容无效一样不加载问题，不悄悄换成默认问题。
         settings = PluginSettings({"decision_questions": "[[[invalid"})
-        self.assertEqual([q.id for q in settings.decision_questions], [q.id for q in default_questions()])
+        self.assertEqual(settings.decision_questions, [])
+        self.assertIn("JSON 无效", settings.decision_questions_warning or "")
+        bad_field = {"version": 6, "questions": [q.to_dict() for q in default_graph()]}
+        bad_field["questions"][0]["triggers"] = [{"event": "typo_event"}]
+        settings = PluginSettings({"decision_questions": json.dumps(bad_field)})
+        self.assertEqual(settings.decision_questions, [])
         self.assertIsNotNone(settings.decision_questions_warning)
 
     def test_empty_array_is_valid(self) -> None:

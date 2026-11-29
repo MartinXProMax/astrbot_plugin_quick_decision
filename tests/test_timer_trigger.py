@@ -89,6 +89,25 @@ class TimerTriggerTests(unittest.IsolatedAsyncioTestCase):
             await self.check(self.now)
         self.assertEqual(self.plugin._self_generate_and_send.await_count, 2)
 
+    async def test_reenabling_does_not_run_a_time_missed_while_disabled(self):
+        self.set_questions(timer_question(daily_time="08:00"))
+        zone = timezone(timedelta(hours=8))
+        day = lambda hour: datetime(2026, 11, 22, hour, tzinfo=zone).timestamp()  # noqa: E731
+        with patch.object(self.main, "_round_clock", side_effect=lambda *_: (self.now, zone)):
+            self.now = day(7)
+            await self.check(self.now)
+            self.plugin.config["enabled"] = False
+            self.now = day(9)
+            await self.check(self.now)
+            # 停用跨过 08:00，下午重新启用：不补发早上的定时消息，等到第二天 08:00。
+            self.plugin.config["enabled"] = True
+            self.now = day(15)
+            await self.check(self.now)
+            self.plugin._self_generate_and_send.assert_not_awaited()
+            self.now = day(8) + 86400
+            await self.check(self.now)
+        self.assertEqual(self.plugin._self_generate_and_send.await_count, 1)
+
     async def test_busy_session_delays_once_without_catching_up_missed_ticks(self):
         await self.check(1000)
         self.runtime.pending_pipeline = DecisionResult()

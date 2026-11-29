@@ -124,6 +124,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         self._silence_task: asyncio.Task[None] | None = None
         self._post_tasks: set[asyncio.Task[None]] = set()
         self._proactive_tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
         self.register_plugin_web_apis()
 
     @property
@@ -212,6 +213,10 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         return await tts.session_voice_enabled(umo) if umo else True
 
     async def terminate(self) -> None:
+        # 发送钩子和超时检查随卸载一起停掉，排在回复后面的消息再也等不到本轮结束，这里放行。
+        self._closed = True
+        for runtime in self.sessions.all_sessions():
+            release_official_pipeline(runtime)
         if self._silence_task and not self._silence_task.done():
             self._silence_task.cancel()
             try:
@@ -276,6 +281,9 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         async with runtime.lock:
             while seq > runtime.consumed_seq and (released := session_release_event(runtime)) is not None:
                 await released.wait()
+            if self._closed:
+                # 插件已卸载：不再判断，交还官方默认流程。
+                return None
             if seq <= runtime.consumed_seq:
                 event.stop_event()
                 return None
@@ -745,6 +753,9 @@ class QuickDecisionPlugin(Star, WebApiMixin):
     async def _check_timers(self) -> None:
         settings = self.settings
         if not settings.enabled:
+            # 停用期间不计时：重新启用后从头建立，错过的不补跑。
+            for runtime in self.sessions.all_sessions():
+                runtime.timer_due.clear()
             return
         for runtime in self.sessions.all_sessions():
             scene = _proactive_scene(runtime.profile.is_private)
@@ -1133,6 +1144,9 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             ),
             "语音：" + self._voice_status_line(settings),
         ]
+        if warning := settings.decision_questions_warning:
+            silent = "，未加载任何问题，本插件不会发言" if not settings.decision_questions else ""
+            lines.append(f"判断问题配置：{warning}{silent}")
         if settings.decision_mode == "model":
             lines.extend(
                 [
