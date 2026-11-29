@@ -368,7 +368,9 @@ class MemeAdapterTests(unittest.TestCase):
                 "group": {"direct_send": True, "enable_interrupt": True},
             }
         )
-        self.assertEqual(settings.choice_threshold, 0.7)
+        # 旧的全局阈值换算到原来勾选「使用插件判断阈值」的每道题。
+        self.assertEqual({q.id: q.threshold for q in settings.decision_questions if q.threshold is not None},
+                         dict.fromkeys(("action", "idle_action", "address_message", "use_meme", "meme_id"), 0.7))
         self.assertEqual(settings.cooldown_seconds, 300)
         self.assertEqual(settings.decision_custom_context, "机器人叫小狼")
         self.assertEqual(settings.target_quote_mode, "first")

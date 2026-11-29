@@ -173,6 +173,8 @@ function normalizeLogAction(action) {
   return action === "join" ? "reply" : action;
 }
 
+// 与后端 web_api.EDITOR_VERSION 一致；字段格式改动时两边一起升级。
+const EDITOR_VERSION = 9;
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const roughPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 
@@ -676,7 +678,7 @@ async function runPreview() {
     const event = state.preview.scene.endsWith("_proactive") ? state.preview.trigger_event : "message_received";
     const list = wf.questionsForScene(state.questions, state.preview.scene, event);
     const data = await bridge.apiPost("decision-preview", {
-      version: 8,
+      version: EDITOR_VERSION,
       scene: state.preview.scene,
       trigger_event: event,
       decision_mode: getMode(),
@@ -1131,9 +1133,29 @@ function renderAsk(q, qIndex) {
 
 // ---------- 选项与结果 ----------
 
+function questionRule(q) {
+  return wf.probabilityRule(q, getMode(), (ref) => slotLabel(q, ref));
+}
+
+function ruleLine(rule) {
+  return h("p", { class: "q-rule", dataset: { rule: "" } }, rule.text, rule.note && h("small", null, rule.note));
+}
+
+// 改阈值或权重时只更新说明、权重列和摘要，不重画卡片，输入框保持焦点。
+function refreshRule(q, qIndex) {
+  const card = $("questions").querySelector(`[data-q="${qIndex}"]`);
+  if (!card) return;
+  const rule = questionRule(q);
+  card.querySelector("[data-rule]")?.replaceWith(ruleLine(rule));
+  card.querySelector(".answers")?.classList.toggle("weights-idle", !rule.picks);
+  const summary = card.querySelector(".q-adv-sum");
+  if (summary) summary.textContent = advancedSummary(q);
+}
+
 function renderOutcomes(q, qIndex) {
   const shares = showsShares(q) ? weightShares(q) : null;
-  const wrap = h("div", { class: cls("answers", q.type === "boolean" && "is-fixed") },
+  const rule = questionRule(q);
+  const wrap = h("div", { class: cls("answers", q.type === "boolean" && "is-fixed", !rule.picks && "weights-idle") },
     h("div", { class: "ans-row ans-head", "aria-hidden": "true" },
       h("span", { class: "ans-col-judge" }, q.type === "boolean" ? "判断模型的回答" : "选项 · 判断模型看到"),
       h("span", { class: "ans-col-weight", title: "默认 1。调高更偏向这一项，0 表示不选" }, "权重"),
@@ -1156,7 +1178,7 @@ function renderOutcomes(q, qIndex) {
       },
     }, icon("plus"), "添加选项"));
   }
-  return section("选项与结果", wrap);
+  return section("选项与结果", ruleLine(rule), wrap);
 }
 
 function weightCell(question, qIndex, ref, label, share) {
@@ -1167,6 +1189,7 @@ function weightCell(question, qIndex, ref, label, share) {
       oninput: (event) => {
         ref.weight = event.target.valueAsNumber;
         refreshShares(question, qIndex);
+        refreshRule(question, qIndex);
       },
     }),
     share !== undefined && h("small", { class: "ans-share", dataset: { share: "" } }, shareText(share)));
@@ -1448,16 +1471,25 @@ function slotByIndex(q, value) {
   return q.type === "boolean" ? q.sides[value] : q.options[Number(value)] || null;
 }
 
-function renderAdvanced(q, qIndex) {
+function advancedSummary(q) {
   const mode = { inherit: "继承默认模式", model: "模型判断", random: "按权重随机" }[q.decision_mode];
   const privateShown = wf.possibleScenes(q).has("private_passive") || q.private_default;
-  const summary = [mode, q.use_threshold ? "用阈值" : "不用阈值",
+  const judged = wf.effectiveMode(q, getMode()) === "model";
+  const threshold = Number.isFinite(q.threshold) ? `阈值 ${roughPercent.format(q.threshold)}` : "不设阈值";
+  return [mode, judged && threshold, judged && q.sample && "抽签",
     `兜底 ${q.default_option ? slotLabel(q, q.default_option) : "无"}`,
     privateShown && `私聊${q.private_default ? `直接选「${slotLabel(q, q.private_default)}」` : "照常判断"}`,
     q.aliases.length && `${q.aliases.length} 个别名`].filter(Boolean).join(" · ");
-  const thresholdNote = q.type === "boolean"
-    ? "仅模型判断。两侧权重都是 1 时，「是」的概率达到阈值才判为是；调整权重后取加权概率较高的一侧。不按温度抽样。"
-    : "仅模型判断。选中答案的原始概率低于插件判断阈值时，按没有选中处理。";
+}
+
+function renderAdvanced(q, qIndex) {
+  const privateShown = wf.possibleScenes(q).has("private_passive") || q.private_default;
+  const judged = wf.effectiveMode(q, getMode()) === "model";
+  const summary = advancedSummary(q);
+  const fallback = wf.thresholdFallback(q);
+  const thresholdNote = "看判断模型给的原始概率，在权重之前。" + (fallback
+    ? `只约束「${slotLabel(q, fallback)}」以外的答案，都没过线时选「${slotLabel(q, fallback)}」并执行它的动作。`
+    : "没有默认答案时所有答案都要过线，都没过线就不记录答案。") + "留空表示不设阈值。";
   const details = h("details", {
     class: "q-adv", open: state.advanced.has(q),
     ontoggle: () => (details.open ? state.advanced.add(q) : state.advanced.delete(q)),
@@ -1479,9 +1511,21 @@ function renderAdvanced(q, qIndex) {
             q.private_default = slotByIndex(q, value);
             refreshEditor(`[data-q="${qIndex}"] [data-field="private_default"]`);
           }, { field: "private_default" })),
-      h("p", { class: "note" }, "兜底答案只写进日志，不执行该选项的动作，也不触发接着问。",
+      h("p", { class: "note" }, "判断失败或答案无效时，兜底答案只写进日志，不执行该选项的动作，也不触发接着问；设了阈值、没有答案过线时，按选中它处理。",
         privateShown ? "私聊直接采用的选项不问判断模型，照常执行动作并触发接着问。" : ""),
-      switchField("使用插件判断阈值", q.use_threshold, (v) => { q.use_threshold = v; refreshEditor(); }, thresholdNote),
+      judged && h("div", { class: "settings-grid" },
+        h("label", { class: "setting" }, h("span", { class: "field-label" }, "阈值（%）"),
+          h("input", {
+            type: "number", min: 0, max: 100, step: "any", placeholder: "不设阈值", inputmode: "decimal",
+            value: q.threshold === null ? "" : Math.round(q.threshold * 1000) / 10, dataset: { field: "threshold" },
+            oninput: (e) => {
+              q.threshold = e.target.value === "" ? null : e.target.valueAsNumber / 100;
+              refreshRule(q, qIndex);
+            },
+          }))),
+      judged && h("p", { class: "note" }, thresholdNote),
+      judged && switchField("按概率抽签", q.sample, (v) => { q.sample = v; refreshEditor(); },
+        "关闭时选「模型概率 × 权重」最高的答案；打开后按它的比例抽签。只在过线的答案之间进行。"),
       q.aliases.length > 0 && h("div", { class: "alias-list" },
         h("span", { class: "field-label" }, "判断模型可能输出的别名"),
         q.aliases.map((alias, i) => h("div", { class: "alias-row", dataset: { i, field: "alias" } },
@@ -1585,7 +1629,7 @@ function fillForm(saved) {
 }
 
 function applyConfig(data, fallbackQuestions) {
-  if (data.version !== 8 || !data.actions || !Array.isArray(data.default_questions)) {
+  if (data.version !== EDITOR_VERSION || !data.actions || !Array.isArray(data.default_questions)) {
     throw new Error("插件版本与页面不匹配，请重载插件后刷新页面");
   }
   state.defaults = data.default_questions;
@@ -1613,7 +1657,7 @@ function showConfigWarning(text) {
 }
 
 async function loadDecisionConfig() {
-  const data = await bridge.apiGet("decision-config", { version: 8 });
+  const data = await bridge.apiGet("decision-config", { version: EDITOR_VERSION });
   applyConfig(data);
   showConfigWarning(data.warning);
   setSaveState("clean");
@@ -1628,7 +1672,7 @@ async function saveDecisionConfig() {
     return;
   }
   const payload = {
-    version: 8,
+    version: EDITOR_VERSION,
     decision_mode: getMode(),
     decision_custom_context: $("custom-context").value,
     decision_questions: collectQuestions(),
@@ -1738,11 +1782,12 @@ function formatAnswer(value) {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-function probabilityBar(label, value, series) {
+function probabilityBar(label, value, series, threshold) {
   return h("div", { class: `prob-bar ${series}` },
     h("span", null, label),
     h("span", { class: "prob-track", "aria-hidden": "true" },
-      value !== null && h("span", { style: `width: ${value * 100}%` })),
+      value !== null && h("span", { style: `width: ${value * 100}%` }),
+      Number.isFinite(threshold) && h("i", { class: "prob-mark", style: `left: ${threshold * 100}%` })),
     h("span", { class: "prob-value" }, value === null ? "—" : percent.format(value)),
   );
 }
@@ -1759,6 +1804,9 @@ function renderProbabilityChart(id, answer, isRandom) {
   const selected = answer.selected_choice ?? answer.choice;
   const info = [];
   if (Number.isFinite(answer.selection_temperature)) info.push(`温度 ${answer.selection_temperature}`);
+  if (Number.isFinite(answer.threshold)) info.push(`阈值 ${percent.format(answer.threshold)}`);
+  if (answer.sample) info.push("抽签");
+  if (answer.below_threshold) info.push("默认以外的答案都没过线，按默认作答");
   if (selected != null) {
     const label = isRandom ? "抽中" : Object.hasOwn(answer, "selected_choice") ? "调整后选中" : "模型原选";
     info.push(`${label} ${optionName(selected)}`);
@@ -1771,7 +1819,7 @@ function renderProbabilityChart(id, answer, isRandom) {
     rows.map(({ key, original, weight, weighted }) => h("div", { class: "prob-option" },
       h("div", { class: "prob-option-name" }, h("b", null, optionName(key)),
         Number.isFinite(weight) && weight !== 1 ? h("small", null, `权重 ×${weight}`) : null),
-      probabilityBar(isRandom ? "等权基准" : "原始", original, "original"),
+      probabilityBar(isRandom ? "等权基准" : "原始", original, "original", answer.threshold),
       probabilityBar("加权后", weighted, "weighted"),
     )),
   );
@@ -1821,7 +1869,7 @@ async function replayLog(item) {
   renderLogs();
   try {
     const data = await bridge.apiPost("decision-replay", {
-      version: 8,
+      version: EDITOR_VERSION,
       round_id: item.round_id,
       decision_mode: getMode(),
       decision_custom_context: $("custom-context").value,
@@ -1937,7 +1985,7 @@ function renderLog(item) {
       detail.append(
         h("p", { class: "hint" }, isRandom
           ? "等权基准表示每个候选的初始机会相同。加权后即为实际抽中概率。"
-          : "加权后按本轮选项权重归一化，温度在此后生效。"),
+          : "原始概率用来比阈值（竖线），加权后的概率用来在过线的答案之间挑选。"),
         ...Object.entries(raw).map(([id, answer]) => renderProbabilityChart(
           id, answer, isRandom || answer?.decision_mode === "random",
         )),

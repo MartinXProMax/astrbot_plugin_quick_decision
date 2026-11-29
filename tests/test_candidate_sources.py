@@ -174,6 +174,14 @@ class CandidateSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(skipped["batches"]), 1)
         self.assertIn("files", skipped["skipped"])
 
+    def test_page_and_backend_share_the_editor_version(self):
+        from pathlib import Path
+
+        from astrbot_plugin_quick_decision import web_api
+
+        page = (Path(web_api.__file__).parent / "views" / "meme_manager" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(f"const EDITOR_VERSION = {web_api.EDITOR_VERSION};", page)
+
     async def test_editor_v8_roundtrip_delete_repair_and_old_editor_protection(self):
         from astrbot_plugin_quick_decision import web_api
 
@@ -185,7 +193,7 @@ class CandidateSourceTests(unittest.IsolatedAsyncioTestCase):
             plugin, _ = _make_plugin(directory)
             plugin.config = Config(plugin.config)
             payload = plugin._decision_config_payload()
-            self.assertEqual(payload["version"], 8)
+            self.assertEqual(payload["version"], web_api.EDITOR_VERSION)
             self.assertEqual(next(q for q in payload["decision_questions"] if q["id"] == "meme_id")["candidate_source"],
                              {"question": "meme_category"})
             request = SimpleNamespace(method="POST", json=AsyncMock(return_value=payload))
@@ -193,13 +201,13 @@ class CandidateSourceTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(web_api, "json_response", side_effect=lambda body: body),
                   patch.object(web_api, "error_response", side_effect=lambda message, status_code: status_code)):
                 saved = await plugin.web_decision_config()
-                self.assertEqual(saved["version"], 8)
-                self.assertEqual(json.loads(plugin.config["decision_questions"])["version"], 6)
+                self.assertEqual(saved["version"], web_api.EDITOR_VERSION)
+                self.assertEqual(json.loads(plugin.config["decision_questions"])["version"], web_api.WORKFLOW_VERSION)
                 original = plugin.config["decision_questions"]
-                payload["version"] = 7
+                payload["version"] = web_api.EDITOR_VERSION - 1
                 self.assertEqual(await plugin.web_decision_config(), 409)
                 self.assertEqual(plugin.config["decision_questions"], original)
-                payload["version"] = 8
+                payload["version"] = web_api.EDITOR_VERSION
                 payload["decision_questions"] = [q for q in payload["decision_questions"] if q["id"] != "meme_category"]
                 self.assertEqual(await plugin.web_decision_config(), 400)
                 self.assertEqual(plugin.config["decision_questions"], original)
@@ -227,9 +235,9 @@ class CandidateSourceTests(unittest.IsolatedAsyncioTestCase):
                     plugin.config["decision_questions"] = {"version": version, "questions": old}
                     original = deepcopy(plugin.config["decision_questions"])
                     projected = plugin._decision_config_payload()
-                    self.assertEqual(projected["version"], 8)
+                    self.assertEqual(projected["version"], web_api.EDITOR_VERSION)
                     self.assertEqual(projected["stored_version"], version)
-                    projected["version"] = 7
+                    projected["version"] = web_api.EDITOR_VERSION - 1
                     projected["decision_questions"][1]["candidate_source"] = "options"
                     request = SimpleNamespace(method="POST", json=AsyncMock(return_value=projected))
                     with (patch.object(web_api, "request", request),

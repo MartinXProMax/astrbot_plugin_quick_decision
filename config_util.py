@@ -46,6 +46,9 @@ MEME_PROMPT = (
     "只根据描述选择，不要假设你能看到原图。"
 )
 MEME_CATEGORY_PROMPT = "若需要配图，请先根据当前语境选择最合适的图库分类；没有合适分类则选 none。"
+# 判断配置的当前版本。7 起阈值和抽签按题设置（threshold、sample），不再使用全局阈值、温度和 use_threshold。
+WORKFLOW_VERSION = 7
+
 TARGET_DEFAULT = {"latest": "沿用会话上下文，自然参与当前话题"}
 MEME_DEFAULT = {"none": "不配表情包"}
 
@@ -305,9 +308,12 @@ def voice_questions() -> list[DecisionQuestion]:
 
 
 def default_graph() -> list[DecisionQuestion]:
-    """「恢复默认问题」、全新安装和配置缺失时使用的判断图（选项动作格式）。"""
+    """「恢复默认问题」、全新安装和外部插件自带问题使用的判断图（选项动作格式，版本 7）。
+
+    发言、是否针对单条消息、是否配图、选表情和是否用语音设 50% 阈值，与旧版默认的全局阈值 0.5 一致；其余题取最高，不抽签。
+    """
     questions, _ = migrate_actions(default_questions())
-    return [*questions, *voice_questions()]
+    return migrate_probability([*questions, *voice_questions()])
 
 
 def dump_decision_questions(questions: list[DecisionQuestion]) -> str:
@@ -429,8 +435,22 @@ def _parse_choice_options(
     return options, None
 
 
+def _parse_probability(item: dict, question_id: str, *, probability_format: bool):
+    """读取阈值和抽签开关，返回 (threshold, sample, 错误)。版本 7 起不再接受旧的 use_threshold。"""
+    if probability_format and "use_threshold" in item:
+        return None, False, f"问题 {question_id} 的 use_threshold 已停用，请改用 threshold（0～1，留空表示不设阈值）"
+    threshold = item.get("threshold")
+    if threshold is not None and (type(threshold) not in (int, float) or not 0.0 <= threshold <= 1.0):
+        return None, False, f"问题 {question_id} 的阈值需要是 0 到 1 之间的数字"
+    sample = item.get("sample", False)
+    if type(sample) is not bool:
+        return None, False, f"问题 {question_id} 的 sample 需要是 true 或 false"
+    return None if threshold is None else float(threshold), sample, None
+
+
 def _parse_one_question(
-    item: Any, *, index: int, seen_ids: set[str], strict: bool, legacy: bool, trigger_format: bool = False
+    item: Any, *, index: int, seen_ids: set[str], strict: bool, legacy: bool, trigger_format: bool = False,
+    probability_format: bool = False,
 ) -> tuple[DecisionQuestion | None, str | None]:
     label = f"第 {index + 1} 个问题"
     if not isinstance(item, dict):
@@ -465,11 +485,17 @@ def _parse_one_question(
     decision_mode = None if legacy else item.get("decision_mode")
     if decision_mode is not None and decision_mode not in ("model", "random"):
         return None, f"问题 {question_id} 的决策模式无效"
+    threshold, sample, error = (None, False, None) if legacy else _parse_probability(
+        item, question_id, probability_format=probability_format)
+    if error:
+        return None, error
     common = {
         "role": role,
         "stage": stage,
         "decision_mode": decision_mode,
-        "use_threshold": not legacy and _as_bool(item.get("use_threshold"), False),
+        "use_threshold": not legacy and not probability_format and _as_bool(item.get("use_threshold"), False),
+        "threshold": threshold,
+        "sample": sample,
         "branches": {} if legacy else item.get("branches", {}),
         "candidate_source": deepcopy(item.get("candidate_source", "options")),
         "requires_candidates": str(item.get("requires_candidates") or ""),
@@ -568,7 +594,7 @@ def _coerce_questions_payload(value: Any) -> tuple[list[Any] | None, str | None]
 
 def parse_decision_questions(
     value: Any, *, strict: bool = False, legacy: bool = True, trigger_format: bool = False,
-    action_format: bool = False,
+    action_format: bool = False, probability_format: bool = False,
 ) -> tuple[list[DecisionQuestion], str | None]:
     """解析自定义判断问题。
 
@@ -595,7 +621,8 @@ def parse_decision_questions(
     active_roles: dict[str, str] = {}
     for index, item in enumerate(payload):
         question, item_error = _parse_one_question(
-            item, index=index, seen_ids=seen_ids, strict=strict, legacy=legacy, trigger_format=trigger_format
+            item, index=index, seen_ids=seen_ids, strict=strict, legacy=legacy, trigger_format=trigger_format,
+            probability_format=probability_format,
         )
         if question is not None and trigger_format:
             if "branches" in item or not isinstance(item.get("triggers"), list):
@@ -741,8 +768,49 @@ def _validate_triggers(questions, action_format=False):
     return None
 
 
-def load_questions(value, *, strict=False):
-    """加载判断图，在读入旧版本时迁移目标分支。"""
+def migrate_probability(questions, threshold=0.5, temperature=0.0):
+    """把版本 7 以前的全局阈值和温度换算到每道题，判断结果与升级前一致。
+
+    - 勾选「使用插件判断阈值」的题，阈值取原来的全局阈值。是否题又改过权重时，原规则不看阈值、
+      取「概率 × 权重」较高的一侧，换算成等价阈值「否的权重 ÷（是的权重 + 否的权重）」，非零权重归 1。
+    - 原来的全局温度大于 0 时，原来会按温度抽样的题（选择题，以及不用阈值的是否题）打开抽签。
+      抽签按「概率 × 权重」的比例，等于原来温度为 1；原来温度不是 1 的，抽中比例会有差别。
+    """
+    threshold = min(max(threshold, 0.0), 1.0)
+    for q in questions:
+        if q.use_threshold:
+            q.use_threshold = False
+            if q.type == "boolean" and (q.true_weight, q.false_weight) != (1.0, 1.0):
+                q.threshold = q.false_weight / (q.true_weight + q.false_weight)
+                q.true_weight, q.false_weight = float(q.true_weight > 0), float(q.false_weight > 0)
+            else:
+                q.threshold = threshold
+        if temperature > 0 and not (q.type == "boolean" and q.threshold is not None):
+            q.sample = True
+    return questions
+
+
+def load_questions(value, *, strict=False, legacy_threshold=0.5, legacy_temperature=0.0):
+    """加载判断图，在读入旧版本时迁移目标分支。
+
+    版本 7 以前的配置还按全局阈值和温度判断，读入后用 legacy_threshold、legacy_temperature 换算到每道题。
+    """
+    questions, warning = _load_graph(value, strict=strict)
+    if _graph_version(value) != WORKFLOW_VERSION:
+        questions = migrate_probability(questions, legacy_threshold, legacy_temperature)
+    return questions, warning
+
+
+def _graph_version(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value.get("version") if isinstance(value, dict) else None
+
+
+def _load_graph(value, *, strict=False):
     if not strict and (value is None or (isinstance(value, str) and not value.strip())):
         return default_questions(), None
     if isinstance(value, str) and value.strip():
@@ -756,13 +824,14 @@ def load_questions(value, *, strict=False):
     if isinstance(value, dict) and "version" in value:
         if (
             type(value.get("version")) is not int
-            or value["version"] not in (2, 3, 4, 5, 6)
+            or value["version"] not in range(2, WORKFLOW_VERSION + 1)
             or not isinstance(value.get("questions"), list)
         ):
             return [], "无法识别的问题配置版本或格式"
         if value["version"] >= 3:
             questions, warning = parse_decision_questions(value["questions"], strict=True, legacy=False, trigger_format=True,
-                                                         action_format=value["version"] >= 5)
+                                                         action_format=value["version"] >= 5,
+                                                         probability_format=value["version"] >= 7)
             if warning:
                 return questions, warning
             if value["version"] >= 4:
@@ -795,10 +864,9 @@ class PluginSettings:
         self.decision_mode = "random" if data.get("decision_mode") == "random" else "model"
         self.decision_provider_id = str(data.get("decision_provider_id") or "").strip()
         # vision_provider_id 自 1.2.0 起停用；配置结构里仍保留该键以免覆盖用户配置，这里不再读取。
-        self.choice_threshold = _as_float(data.get("choice_threshold"), 0.5)
-        self.choice_temperature = _as_float(
-            data.get("choice_temperature"), 0.0, maximum=2.0
-        )
+        # choice_threshold、choice_temperature 自判断配置版本 7 起停用，只用来把旧配置换算到每道题。
+        legacy_threshold = _as_float(data.get("choice_threshold"), 0.5)
+        legacy_temperature = _as_float(data.get("choice_temperature"), 0.0, maximum=2.0)
         self.context_message_limit = _as_int(
             data.get("context_message_limit"), 20, minimum=1
         )
@@ -845,7 +913,8 @@ class PluginSettings:
             except ValueError:
                 pass
         self.workflow_version = graph.get("version") if isinstance(graph, dict) else None
-        self.decision_questions, self.decision_questions_warning = load_questions(graph)
+        self.decision_questions, self.decision_questions_warning = load_questions(
+            graph, legacy_threshold=legacy_threshold, legacy_temperature=legacy_temperature)
         plugins = data.get("external_plugins")
         plugins = plugins if isinstance(plugins, Mapping) else {}
         self.disabled_plugins = frozenset(

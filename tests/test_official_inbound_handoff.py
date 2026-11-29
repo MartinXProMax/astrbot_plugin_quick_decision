@@ -985,9 +985,11 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         from engine_helpers import _build_questions
         from astrbot_plugin_quick_decision.models import BufferedMessage
 
+        from astrbot_plugin_quick_decision.web_api import EDITOR_VERSION
+
         payload = self.plugin._decision_config_payload()
         self.assertNotIn("builtin_questions", payload)
-        self.assertEqual(payload["version"], 8)
+        self.assertEqual(payload["version"], EDITOR_VERSION)
         self.assertIn("send_meme", payload["actions"])
         ids = {q["id"] for q in payload["decision_questions"]}
         messages = [BufferedMessage("msg1", "u1", "User", "user", "Hello")]
@@ -1150,7 +1152,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
               patch.object(web_api, "json_response", side_effect=lambda body: body),
               patch.object(web_api, "error_response", side_effect=lambda msg, status_code: status_code)):
             initial = await self.plugin.web_decision_config()
-            self.assertEqual(initial["version"], 8)
+            self.assertEqual(initial["version"], web_api.EDITOR_VERSION)
             self.assertTrue(all("role" not in q for q in initial["default_questions"]))
             self.assertEqual(set(initial["actions"]),
                              {"request_reply", "add_context", "quote_message", "send_meme",

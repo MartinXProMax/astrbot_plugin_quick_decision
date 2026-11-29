@@ -17,7 +17,7 @@ from astrbot.api.provider import DecisionBooleanAnswer, DecisionBooleanQuestion,
 from astrbot.api.web import error_response, json_response, request
 
 from .candidate_sources import CATALOGS, example_catalogs
-from .config_util import PluginSettings, default_graph, load_questions
+from .config_util import WORKFLOW_VERSION, PluginSettings, default_graph, load_questions
 from .decision_engine import ask_decision, evaluate_post_reply, preview_workflow
 from .external_plugins import EXTERNAL_PLUGINS
 from .models import BufferedMessage
@@ -35,11 +35,12 @@ from .workflow_actions import (
 SCHEMA_PATH = Path(__file__).with_name("_conf_schema.json")
 
 # 「插件设置」页展示的配置项，分组顺序即页面顺序。标签、说明和取值范围取自 _conf_schema.json。
-# decision_mode、decision_custom_context、decision_questions 在「判断配置」页编辑；vision_provider_id 已停用。
+# decision_mode、decision_custom_context、decision_questions 在「判断配置」页编辑；vision_provider_id 已停用；
+# choice_threshold、choice_temperature 已改为每道题的阈值和抽签开关，只用来换算旧配置。
 SETTING_SECTIONS = (
     ("run", "运行", "", ("enabled", "dry_run")),
     ("judge", "判断模型", "仅模型判断的问题使用这些设置。", (
-        "decision_provider_id", "choice_threshold", "choice_temperature", "context_message_limit")),
+        "decision_provider_id", "context_message_limit")),
     ("pace", "节奏", "", ("debounce_seconds", "cooldown_seconds")),
     ("group", "群聊", None, (
         "group.enable_interrupt", "group.target_quote_mode", "group.enable_proactive_after_silence",
@@ -158,7 +159,7 @@ def validate_setting(field: dict, value):
 
 
 # 判断配置页的编辑器版本。随插件发布的页面只发这一版；升级前打开的旧页面请求会被拒绝，提示刷新。
-EDITOR_VERSION = 8
+EDITOR_VERSION = 9
 
 
 def _current_editor(payload: dict) -> bool:
@@ -293,7 +294,7 @@ class WebApiMixin:
         edited = payload.get("decision_questions")
         if mode not in ("model", "random") or not _current_editor(payload) or not isinstance(edited, list):
             return error_response("当前草稿格式无效，请刷新配置后重试", status_code=400)
-        questions, error = load_questions({"version": 6, "questions": edited}, strict=True)
+        questions, error = load_questions({"version": WORKFLOW_VERSION, "questions": edited}, strict=True)
         if error:
             return error_response(error, status_code=400)
         settings = PluginSettings(dict(self.config))
@@ -360,7 +361,7 @@ class WebApiMixin:
             "decision_mode": settings.decision_mode,
             "decision_custom_context": settings.decision_custom_context,
             "version": EDITOR_VERSION,
-            "workflow_version": 6,
+            "workflow_version": WORKFLOW_VERSION,
             "stored_version": settings.workflow_version,
             "events": WORKFLOW_EVENTS,
             "actions": ACTIONS,
@@ -390,7 +391,7 @@ class WebApiMixin:
         if not isinstance(trigger_event, str) or (trigger_event and trigger_event not in allowed_events):
             return error_response("触发事件与预览场景不匹配", status_code=400)
         settings.decision_questions, error = load_questions(
-            {"version": 6, "questions": payload.get("decision_questions")}, strict=True)
+            {"version": WORKFLOW_VERSION, "questions": payload.get("decision_questions")}, strict=True)
         if error:
             return error_response(error, status_code=400)
         voice = await self._voice_for(payload["scene"])
@@ -421,7 +422,7 @@ class WebApiMixin:
                     if isinstance(q.get("triggers"), list):
                         q["triggers"] = [t for t in q["triggers"] if not (
                             isinstance(t, dict) and isinstance(t.get("question"), str) and t["question"] in deleted)]
-        questions, error = load_questions({"version": 6, "questions": edited}, strict=True)
+        questions, error = load_questions({"version": WORKFLOW_VERSION, "questions": edited}, strict=True)
         if error:
             return error_response(error, status_code=400)
 
@@ -432,7 +433,7 @@ class WebApiMixin:
             "decision_mode": mode,
             "decision_custom_context": custom_context,
             "decision_questions": json.dumps(
-                {"version": 6, "questions": [q.to_dict() for q in questions]},
+                {"version": WORKFLOW_VERSION, "questions": [q.to_dict() for q in questions]},
                 ensure_ascii=False, indent=2,
             ),
         }

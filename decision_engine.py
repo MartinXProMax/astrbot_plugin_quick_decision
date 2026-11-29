@@ -65,8 +65,10 @@ class DecisionSpec:
     question: Question | None
     candidate_source: str
     default: str | bool | None = None
-    threshold: float = 0.0
-    temperature: float = 0.0
+    # 默认选项以外的答案至少需要的模型原始概率；None 表示不设阈值。
+    threshold: float | None = None
+    # 在过线的答案里按「概率 × 权重」抽签；关闭时取最高。
+    sample: bool = False
     allowed: frozenset[str] = frozenset()
     option_weights: dict[str, float] = field(default_factory=dict)
     actions: dict[str, list[dict]] = field(default_factory=dict)
@@ -93,37 +95,20 @@ class PostDecisionPlan:
     inputs: dict = field(default_factory=dict)
 
 
-def _select_option(
-    probabilities: Mapping[str, float],
-    *,
-    temperature: float,
-    option_weights: Mapping[str, float],
-) -> tuple[str | None, dict[str, float]]:
-    scores = {
-        option_id: math.log(probability) + math.log(option_weights.get(option_id, 1.0))
-        for option_id, probability in probabilities.items()
-        if isinstance(probability, (int, float))
-        and math.isfinite(probability)
-        and 0.0 < probability <= 1.0
-        and option_weights.get(option_id, 1.0) > 0.0
-    }
-    if not scores:
-        return None, {}
-    best = max(scores, key=scores.__getitem__)
-    if temperature == 0.0:
-        return best, {key: float(key == best) for key in scores}
-    # 先减去最大分数，避免极低温度下权重全部下溢为零。
-    weights = {
-        key: math.exp((score - scores[best]) / temperature)
-        for key, score in scores.items()
-    }
-    total = sum(weights.values())
-    distribution = {key: weight / total for key, weight in weights.items()}
-    selected = random.choices(list(weights), weights=list(weights.values()), k=1)[0]
-    return selected, distribution
+def _slot_key(value) -> str | None:
+    """答案值对应的选项键：是否题为 true/false。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
 
 
 def _evaluate_answer(spec: DecisionSpec, answer: object) -> DecisionOutcome:
+    """先过线，再挑选，都没过线就用默认。
+
+    阈值看模型的原始概率，只约束默认选项以外的答案；没有默认选项时所有答案都要过线。
+    权重只在过线的答案之间起作用：取「概率 × 权重」最高的一项，开了抽签就按它的比例抽。
+    没有答案过线时，有默认选项就当作选中了默认选项，否则本题没有答案。
+    """
     outcome = DecisionOutcome(value=spec.default)
     if spec.kind == "fixed":
         outcome.status = "skipped"
@@ -146,47 +131,64 @@ def _evaluate_answer(spec: DecisionSpec, answer: object) -> DecisionOutcome:
             confidence=answer.confidence,
         )
         outcome.probabilities = dict(answer.probabilities)
-        selected = answer.choice
+        model_choice = answer.choice
     elif not is_choice and isinstance(answer, DecisionBooleanAnswer):
         raw["probability"] = answer.probability
         outcome.probabilities = {
             "true": answer.probability,
             "false": 1.0 - answer.probability,
         }
-        selected = "true" if answer.probability >= spec.threshold else "false"
+        model_choice = "true" if answer.probability >= 0.5 else "false"
     else:
         outcome.status, outcome.reason = "invalid", "answer_type"
         return outcome
-    selected_probability = answer.probability
-    if spec.temperature > 0.0 or any(w != 1.0 for w in spec.option_weights.values()):
-        selected, distribution = _select_option(
-            {
-                key: value
-                for key, value in outcome.probabilities.items()
-                if key in spec.allowed
-            },
-            temperature=spec.temperature,
-            option_weights=spec.option_weights,
-        )
-        outcome.selection_probabilities = distribution
-        raw.update(
-            selected_choice=selected,
-            selection_probabilities=distribution,
-            selection_temperature=spec.temperature,
-            option_weights=dict(spec.option_weights),
-        )
-        if selected is None:
-            outcome.status, outcome.reason = "invalid", "no_selectable_option"
-            return outcome
-        selected_probability = outcome.probabilities[selected]
-        if is_choice:
-            raw["selected_probability"] = selected_probability
-    if selected not in spec.allowed:
+    if model_choice not in spec.allowed:
         outcome.status, outcome.reason = "invalid", "unknown_option"
-    elif is_choice and not selected_probability >= spec.threshold:
-        outcome.status, outcome.reason = "fallback", "below_threshold"
+        return outcome
+    weights = spec.option_weights
+    weighted = any(w != 1.0 for w in weights.values())
+    if weighted:
+        raw["option_weights"] = dict(weights)
+    if spec.sample:
+        raw["sample"] = True
+    candidates = {
+        key: probability
+        for key, probability in outcome.probabilities.items()
+        if key in spec.allowed
+        and isinstance(probability, (int, float))
+        and math.isfinite(probability)
+        and 0.0 < probability <= 1.0
+        and weights.get(key, 1.0) > 0.0
+    }
+    if spec.threshold is not None:
+        raw["threshold"] = spec.threshold
+        default_key = _slot_key(spec.default)
+        candidates = {key: p for key, p in candidates.items() if key != default_key and p >= spec.threshold}
+        if not candidates:
+            raw["below_threshold"] = True
+            outcome.reason = "below_threshold"
+            if default_key is None:
+                outcome.status = "fallback"
+            return outcome
+    if not candidates:
+        outcome.status, outcome.reason = "invalid", "no_selectable_option"
+        return outcome
+    scores = {key: p * weights.get(key, 1.0) for key, p in candidates.items()}
+    if spec.sample and len(scores) > 1:
+        total = sum(scores.values())
+        outcome.selection_probabilities = {key: score / total for key, score in scores.items()}
+        raw["selection_probabilities"] = outcome.selection_probabilities
+        selected = random.choices(list(scores), weights=list(scores.values()), k=1)[0]
     else:
-        outcome.value = selected if is_choice else selected == "true"
+        best = max(scores.values())
+        # 模型原选过了线、又没有权重改变排名（或并列）时沿用它。
+        keep = model_choice in scores and (not weighted or scores[model_choice] == best)
+        selected = model_choice if keep else max(scores, key=scores.__getitem__)
+    if weighted or spec.sample or spec.threshold is not None:
+        raw["selected_choice"] = selected
+        if is_choice:
+            raw["selected_probability"] = outcome.probabilities[selected]
+    outcome.value = selected if is_choice else selected == "true"
     return outcome
 
 
@@ -388,7 +390,8 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
         if not in_scene and all("event" in t for t in item.triggers):
             continue
         fixed = item.private_default if scene == "private_passive" else ""
-        default = fixed or item.default_option or (False if item.type == "boolean" and item.use_threshold else None)
+        # 是否题设了阈值又没指定默认时，阈值约束「是」，没过线判为否。
+        default = fixed or item.default_option or (False if item.type == "boolean" and item.threshold is not None else None)
         if item.type == "boolean" and isinstance(default, str):
             default = default == "true"
         eligible = in_scene and (not item.requires_candidates or available.get(item.requires_candidates, False))
@@ -398,8 +401,7 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
             is_root=root, parents=parents, stage=item.stage,
             source_question=source_question(item.candidate_source), eligible=eligible,
             decision_mode=item.decision_mode or settings.decision_mode,
-            threshold=settings.choice_threshold if item.use_threshold else (0.5 if item.type == "boolean" else 0.0),
-            temperature=0.0 if item.type == "boolean" and item.use_threshold else settings.choice_temperature,
+            threshold=item.threshold, sample=item.sample,
         )
         specs.append(spec)
         if fixed or not eligible:

@@ -270,18 +270,20 @@ class DecisionConfigTests(unittest.TestCase):
         empty = PluginSettings({"decision_custom_context": "   "})
         self.assertEqual(empty.decision_custom_context, "")
 
-    def test_choice_temperature_defaults_and_is_clamped(self) -> None:
-        self.assertEqual(PluginSettings({}).choice_temperature, 0.0)
-        self.assertEqual(
-            PluginSettings({"choice_temperature": 3}).choice_temperature,
-            2.0,
-        )
-        self.assertEqual(
-            PluginSettings({"choice_temperature": -1}).choice_temperature,
-            0.0,
-        )
-        for value in (float("nan"), float("inf"), "invalid", 10**400):
-            self.assertEqual(PluginSettings({"choice_temperature": value}).choice_temperature, 0.0)
+    def test_legacy_temperature_turns_on_sampling_where_it_used_to_apply(self) -> None:
+        def sampled(config):
+            return {q.id for q in PluginSettings(config).decision_questions if q.sample}
+
+        self.assertEqual(sampled({}), set())
+        for value in (-1, 0, float("nan"), float("inf"), "invalid", 10**400):
+            self.assertEqual(sampled({"choice_temperature": value}), set(), value)
+        # 原来的温度作用于选择题和不用阈值的是否题；用阈值的是否题原来就不抽样。
+        for value in (0.05, 1, 3):
+            self.assertEqual(sampled({"choice_temperature": value}),
+                             {"action", "idle_action", "target_message_id", "length", "meme_category", "meme_id"})
+        # 在新版判断配置里保存过之后，旧的全局温度不再生效。
+        saved = {"version": 7, "questions": [q.to_dict() for q in default_graph()]}
+        self.assertEqual(sampled({"choice_temperature": 1, "decision_questions": saved}), set())
 
     def test_question_can_override_default_decision_mode(self) -> None:
         payload = [{
@@ -376,46 +378,50 @@ class DecisionConfigTests(unittest.TestCase):
         self.assertEqual(result.raw["length"]["choice"], "short")
         self.assertEqual(result.raw["length"]["option_weights"]["long"], 3.0)
 
-    def test_temperature_adjusts_the_weighted_distribution(self) -> None:
+    def test_sampling_draws_by_probability_times_weight(self) -> None:
         questions = default_decision_questions()
         questions[0].options[1].weight = 2.0
         answer = DecisionChoiceAnswer(
             choice="short", probability=0.8,
             probabilities={"short": 0.8, "long": 0.2, "unknown": 1.0}, confidence=0.8,
         )
-        for temperature, expected_long in ((0.5, 0.2), (1.0, 1 / 3), (2.0, 1 / (1 + 2**0.5))):
-            with self.subTest(temperature=temperature), patch(
-                "astrbot_plugin_quick_decision.decision_engine.random.choices", return_value=["long"]
-            ) as sample:
-                result = _parse_answers(
-                    {"length": answer}, scene="private_passive", memes=[],
-                    settings=PluginSettings({
-                        "choice_temperature": temperature,
-                        "decision_questions": dump_decision_questions(questions),
-                    }),
-                )
-                distribution = result.raw["length"]["selection_probabilities"]
-                self.assertAlmostEqual(distribution["long"], expected_long)
-                self.assertAlmostEqual(sum(distribution.values()), 1.0)
-                self.assertEqual(set(sample.call_args.args[0]), {"short", "long"})
-                passed = dict(zip(sample.call_args.args[0], sample.call_args.kwargs["weights"]))
-                self.assertAlmostEqual(passed["long"] / sum(passed.values()), expected_long)
-                self.assertEqual(result.session_hints, [DEFAULT_LONG_SESSION_HINT])
+        with patch(
+            "astrbot_plugin_quick_decision.decision_engine.random.choices", return_value=["long"]
+        ) as sample:
+            result = _parse_answers(
+                {"length": answer}, scene="private_passive", memes=[],
+                settings=PluginSettings({
+                    "choice_temperature": 1,
+                    "decision_questions": dump_decision_questions(questions),
+                }),
+            )
+        # 0.2 × 2 ÷（0.8 × 1 + 0.2 × 2）；不在本题选项里的 unknown 不参与。
+        distribution = result.raw["length"]["selection_probabilities"]
+        self.assertAlmostEqual(distribution["long"], 1 / 3)
+        self.assertAlmostEqual(sum(distribution.values()), 1.0)
+        self.assertEqual(set(sample.call_args.args[0]), {"short", "long"})
+        passed = dict(zip(sample.call_args.args[0], sample.call_args.kwargs["weights"]))
+        self.assertAlmostEqual(passed["long"] / sum(passed.values()), 1 / 3)
+        self.assertTrue(result.raw["length"]["sample"])
+        self.assertEqual(result.session_hints, [DEFAULT_LONG_SESSION_HINT])
 
     def test_zero_weight_excludes_an_option_with_or_without_sampling(self) -> None:
         questions = default_decision_questions()
         questions[0].options[0].weight = 0.0
         for temperature in (0.0, 1.0):
-            result = _parse_answers(
-                {"length": _choice("short", 0.9)},
-                scene="private_passive", memes=[],
-                settings=PluginSettings({
-                    "choice_temperature": temperature,
-                    "decision_questions": dump_decision_questions(questions),
-                }),
-            )
+            with patch("astrbot_plugin_quick_decision.decision_engine.random.choices") as sample:
+                result = _parse_answers(
+                    {"length": _choice("short", 0.9)},
+                    scene="private_passive", memes=[],
+                    settings=PluginSettings({
+                        "choice_temperature": temperature,
+                        "decision_questions": dump_decision_questions(questions),
+                    }),
+                )
             self.assertEqual(result.length, "long")
-            self.assertNotIn("short", result.raw["length"]["selection_probabilities"])
+            self.assertEqual(result.raw["length"]["selected_choice"], "long")
+            # 只剩一个可选答案，开了抽签也不用抽。
+            sample.assert_not_called()
 
     def test_weighted_boolean_uses_selected_hint(self) -> None:
         question = DecisionQuestion(
@@ -441,21 +447,23 @@ class DecisionConfigTests(unittest.TestCase):
             if temperature == 1.0:
                 self.assertAlmostEqual(result.raw["followup"]["selection_probabilities"]["true"], 2 / 3)
 
-    def test_sampling_handles_very_low_temperature_and_invalid_probabilities(self) -> None:
+    def test_invalid_probabilities_leave_nothing_to_choose(self) -> None:
         for probabilities, expected in (
             ({"short": 0.8, "long": 0.2}, "short"),
             ({"short": float("nan"), "long": float("inf")}, None),
             ({"short": 0.0, "long": -1.0}, None),
         ):
-            result = _parse_answers(
-                {"length": DecisionChoiceAnswer(
-                    choice="long", probability=0.2, probabilities=probabilities, confidence=0.8,
-                )},
-                scene="private_passive", memes=[],
-                settings=PluginSettings({"choice_temperature": 1e-300}),
-            )
-            self.assertEqual(result.length, expected)
-            self.assertEqual(bool(result.session_hints), expected is not None)
+            for temperature in (0, 1):
+                result = _parse_answers(
+                    {"length": DecisionChoiceAnswer(
+                        choice="short", probability=0.8, probabilities=probabilities, confidence=0.8,
+                    )},
+                    scene="private_passive", memes=[],
+                    settings=PluginSettings({"choice_temperature": temperature}),
+                )
+                if temperature == 0 or expected is None:
+                    self.assertEqual(result.length, expected)
+                self.assertEqual(bool(result.session_hints), expected is not None)
 
     def test_sampling_does_not_bypass_builtin_confidence_threshold(self) -> None:
         with patch(

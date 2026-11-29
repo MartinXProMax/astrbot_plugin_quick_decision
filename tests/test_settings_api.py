@@ -22,7 +22,9 @@ from astrbot_plugin_quick_decision import web_api
 
 SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
 # 在「判断配置」页编辑或已停用的配置项，不出现在「插件设置」页。
-ELSEWHERE = {"decision_mode", "decision_custom_context", "decision_questions", "vision_provider_id"}
+# choice_threshold、choice_temperature 已停用，只用来换算旧配置，不在设置页显示。
+ELSEWHERE = {"decision_mode", "decision_custom_context", "decision_questions", "vision_provider_id",
+             "choice_threshold", "choice_temperature"}
 
 
 def schema_keys(node=SCHEMA, prefix=""):
@@ -84,14 +86,14 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_post_saves_only_changed_keys_and_keeps_other_group_keys(self):
         self.plugin.config["decision_mode"] = "random"
         data = await self.call("POST", {"changes": {
-            "dry_run": True, "choice_threshold": 0.65, "group.silence_seconds": 900.0,
+            "dry_run": True, "debounce_seconds": 2.5, "group.silence_seconds": 900.0,
             "group.target_quote_mode": "all", "decision_provider_id": "  judge-1  ",
             "private.hourly_proactive_limit": 5, "decision_log_limit": 500,
         }})
         config = self.plugin.config
         config.save_config_async.assert_awaited_once()
         self.assertIs(config["dry_run"], True)
-        self.assertEqual(config["choice_threshold"], 0.65)
+        self.assertEqual(config["debounce_seconds"], 2.5)
         self.assertEqual(config["decision_provider_id"], "judge-1")
         self.assertEqual(config["group"]["silence_seconds"], 900)
         self.assertIsInstance(config["group"]["silence_seconds"], int)
@@ -113,7 +115,8 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
             "bool for number": {"cooldown_seconds": True},
             "fraction for int": {"cooldown_seconds": 30.5},
             "below range": {"group.silence_seconds": 10},
-            "above range": {"choice_temperature": 2.5},
+            "above range": {"debounce_seconds": 31},
+            "retired": {"choice_threshold": 0.6},
             "not finite": {"debounce_seconds": float("nan")},
             "bad option": {"group.target_quote_mode": "both"},
             "too long": {"decision_provider_id": "x" * 201},

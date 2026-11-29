@@ -131,7 +131,7 @@ class DecisionLogTests(unittest.IsolatedAsyncioTestCase):
                                                  asdict(_user("trigger", "追问", 1230))],
                                   "evaluated_at": 1234, "at_or_quoted": True}}
         await self.plugin.sessions.append_log(row)
-        payload = {"version": 8, "round_id": "replay", "decision_mode": "model",
+        payload = {"version": web_api.EDITOR_VERSION, "round_id": "replay", "decision_mode": "model",
                    "decision_custom_context": "草稿背景", "decision_questions": graph(post=True)}
         service = AsyncMock(side_effect=[{
             "speak": DecisionChoiceAnswer("yes", 1, {"yes": 1, "no": 0}, 1),
@@ -172,7 +172,7 @@ class DecisionLogTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin._run_proactive(runtime, timer_roots={"due"})
         row = self.plugin.sessions.recent_logs()[0]
         self.assertEqual(row["replay_context"]["timer_roots"], ["due"])
-        payload = {"version": 8, "round_id": row["round_id"], "decision_mode": "random",
+        payload = {"version": web_api.EDITOR_VERSION, "round_id": row["round_id"], "decision_mode": "random",
                    "decision_questions": questions}
         with (patch.object(web_api, "request", SimpleNamespace(json=AsyncMock(return_value=payload))),
               patch.object(web_api, "json_response", side_effect=lambda value: value)):

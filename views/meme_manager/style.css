@@ -1640,6 +1640,24 @@ textarea.is-invalid {
   font-variant-numeric: tabular-nums;
 }
 
+/* 设了阈值后最多一个答案能过线，权重只在为 0 时起作用 */
+.weights-idle .ans-weight input {
+  opacity: 0.55;
+}
+
+/* 本题怎么定答案 */
+.q-rule {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.q-rule small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .ans-share {
   color: var(--muted);
   font-size: 11.5px;
@@ -2282,10 +2300,21 @@ textarea.is-invalid {
 }
 
 .prob-track {
+  position: relative;
   background: var(--line);
   height: 7px;
   border-radius: 4px;
   overflow: hidden;
+}
+
+/* 阈值位置 */
+.prob-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ink);
 }
 
 .prob-track > span {

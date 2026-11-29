@@ -125,7 +125,12 @@ class DecisionQuestion:
     true_tool: str = ""
     false_tool: str = ""
     role: str = "answer"
+    # 旧版「使用插件判断阈值」。只出现在旧配置和旧默认题里，读入时由 config_util.migrate_probability 换算成 threshold。
     use_threshold: bool = False
+    # 模型判断时，默认选项以外的答案至少需要的模型原始概率（0～1）；None 表示不设阈值。
+    threshold: float | None = None
+    # 模型判断时，在过线的答案里按「概率 × 权重」抽签；关闭时取最高。
+    sample: bool = False
     proactive_instructions: str = ""
     proactive_none_criteria: str = ""
     ask_private: bool = False
@@ -150,8 +155,14 @@ class DecisionQuestion:
     def to_dict(self) -> dict[str, Any]:
         data = {
             k: getattr(self, k)
-            for k in ("id", "enabled", "type", "instructions", "role", "use_threshold")
+            for k in ("id", "enabled", "type", "instructions", "role")
         }
+        if self.use_threshold:
+            data["use_threshold"] = True
+        if self.threshold is not None:
+            data["threshold"] = self.threshold
+        if self.sample:
+            data["sample"] = True
         if self.type == "choice":
             data["options"] = [item.to_dict() for item in self.options]
         else:

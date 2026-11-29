@@ -445,7 +445,7 @@ class UnifiedDecisionTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch(
             "astrbot_plugin_quick_decision.decision_engine.random.choices",
-            side_effect=[["reply"], ["long"], ["false"], ["cat"], ["m1"]],
+            side_effect=[["long"], ["false"], ["m1"]],
         ) as sample:
             result = await self.ask(
                 service,
@@ -471,13 +471,12 @@ class UnifiedDecisionTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(service.ask.call_args.kwargs["provider_id"], "system-one")
+        # 发言和选表情有 50% 阈值，只有一个答案过线，不用抽签；回复目标仍最后抽。
         self.assertEqual(
             [list(c.args[0]) for c in sample.call_args_list],
             [
-                ["none", "reply"],
                 ["short", "long"],
                 ["true", "false"],
-                ["none", "cat"],
                 ["latest", "m1"],
             ],
         )
@@ -850,10 +849,13 @@ class OutcomeTests(unittest.TestCase):
             settings=PluginSettings({"choice_threshold": 0.8}),
             memes=[{"id": "cat", "description": "微笑"}],
         )
+        # 「回复」没到 80%，按默认选项「沉默」作答。
         self.assertEqual(
-            (result.outcomes["action"].status, result.outcomes["action"].reason),
-            ("fallback", "below_threshold"),
+            (result.outcomes["action"].status, result.outcomes["action"].reason, result.action),
+            ("ok", "below_threshold", "none"),
         )
+        self.assertTrue(result.raw["action"]["below_threshold"])
+        self.assertEqual(result.raw["action"]["threshold"], 0.8)
         self.assertEqual(result.outcomes["length"].reason, "preasked_discarded")
         self.assertEqual(result.outcomes["use_meme"].reason, "preasked_discarded")
         self.assertEqual(result.outcomes["meme_id"].reason, "branch_not_selected")
@@ -893,6 +895,65 @@ class OutcomeTests(unittest.TestCase):
         self.assertTrue(result.custom_answers["followup"])
         self.assertFalse(result.use_meme)
 
+
+
+class ThresholdRuleTests(unittest.TestCase):
+    """先过线（看模型原始概率，只约束默认以外的答案），再在过线的答案里按「概率 × 权重」挑选，都没过线用默认。"""
+
+    def judge(self, answer, **fields):
+        question = {
+            "id": "q", "type": "choice", "instructions": "说话？", "triggers": [{"event": "message_received"}],
+            "options": [{"id": "none", "criteria": "不说"}, {"id": "reply", "criteria": "说"}],
+            "actions": {"reply": [{"tool": "request_reply"}], "none": [{"tool": "add_context", "text": "保持沉默"}]},
+            "default_option": "none", **fields,
+        }
+        settings = PluginSettings({"decision_questions": {"version": 7, "questions": [question]}})
+        return _parse_answers({"q": answer}, scene="group_passive", settings=settings, memes=[])
+
+    def test_lower_threshold_speaks_up_even_when_silence_is_likelier(self):
+        answer = choice("none", none=0.65, reply=0.35)
+        self.assertEqual(self.judge(answer, threshold=0.3).action, "reply")
+        quiet = self.judge(answer, threshold=0.5)
+        # 没过线时按默认选项作答，并执行它的动作。
+        self.assertEqual((quiet.action, quiet.outcomes["q"].status, quiet.outcomes["q"].reason),
+                         ("none", "ok", "below_threshold"))
+        self.assertEqual(quiet.session_hints, ["保持沉默"])
+
+    def test_threshold_reads_the_model_probability_before_weights(self):
+        options = [{"id": "none", "criteria": "不说"}, {"id": "reply", "criteria": "说", "weight": 10}]
+        self.assertEqual(self.judge(choice("none", none=0.7, reply=0.3), threshold=0.4, options=options).action, "none")
+
+    def test_weights_and_sampling_only_choose_among_answers_over_the_line(self):
+        options = [{"id": "none", "criteria": "不说"}, {"id": "reply", "criteria": "说"},
+                   {"id": "cheer", "criteria": "起哄", "weight": 2}, {"id": "joke", "criteria": "玩笑"}]
+        answer = choice("none", none=0.4, reply=0.3, cheer=0.25, joke=0.05)
+        picked = self.judge(answer, threshold=0.2, options=options)
+        self.assertEqual(picked.answers["q"], "cheer")
+        with patch("astrbot_plugin_quick_decision.decision_engine.random.choices", return_value=["reply"]) as draw:
+            drawn = self.judge(answer, threshold=0.2, options=options, sample=True)
+        self.assertEqual(drawn.answers["q"], "reply")
+        # 默认选项和没过线的 joke 不参与抽签。
+        self.assertEqual(dict(zip(draw.call_args.args[0], draw.call_args.kwargs["weights"])), {"reply": 0.3, "cheer": 0.5})
+        self.assertEqual(set(drawn.raw["q"]["selection_probabilities"]), {"reply", "cheer"})
+
+    def test_without_a_default_nothing_over_the_line_means_no_answer(self):
+        result = self.judge(choice("none", none=0.55, reply=0.45), threshold=0.6, default_option="", actions={})
+        self.assertEqual((result.outcomes["q"].status, result.outcomes["q"].reason), ("fallback", "below_threshold"))
+        self.assertNotIn("q", result.answers)
+
+    def test_boolean_threshold_guards_the_side_other_than_the_default(self):
+        def answer(probability, **fields):
+            question = {"id": "b", "type": "boolean", "instructions": "配图？",
+                        "triggers": [{"event": "message_received"}], "actions": {}, **fields}
+            settings = PluginSettings({"decision_questions": {"version": 7, "questions": [question]}})
+            return _parse_answers({"b": DecisionBooleanAnswer(probability=probability)},
+                                  scene="group_passive", settings=settings, memes=[]).answers["b"]
+
+        self.assertTrue(answer(0.35, threshold=0.3))
+        self.assertFalse(answer(0.25, threshold=0.3))
+        # 默认为「是」时，阈值约束「否」。
+        self.assertTrue(answer(0.4, threshold=0.7, default_option="true"))
+        self.assertFalse(answer(0.2, threshold=0.7, default_option="true"))
 
 if __name__ == "__main__":
     unittest.main()

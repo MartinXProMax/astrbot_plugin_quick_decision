@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   candidateSourceChoices, candidateSourceIssue, candidateType, configureCandidateCatalogs, previewCandidateItems,
   actionAvailability, changeSource, changeStage, changeType, deleteOption, deleteQuestion, findSlot,
-  normalizeQuestions, pluginQuestions, possibleScenes, questionIssues, questionsForScene, questionsToAdd, reachable,
+  normalizeQuestions, pluginQuestions, possibleScenes, probabilityRule, questionIssues, questionsForScene, questionsToAdd,
+  reachable,
   replySources, roots,
   runChange, serializeQuestion,
   sourceChoices, templateQuestion, validate, wouldCycle,
@@ -20,7 +21,7 @@ const CATALOG = {
   },
 };
 
-const base = (id, fields) => ({ id, enabled: true, instructions: id, use_threshold: false, actions: {}, ...fields });
+const base = (id, fields) => ({ id, enabled: true, instructions: id, actions: {}, ...fields });
 const yesNo = { type: "boolean", true_weight: 1, false_weight: 1 };
 const options = (...ids) => ({ type: "choice", options: ids.map((id) => ({ id, criteria: id, weight: 1 })) });
 
@@ -391,4 +392,45 @@ test("可达题默认停在停用题，流程图找无入口题时连停用题�
   const entry = roots(questions, "message_received");
   assert.deepEqual(ids(reachable(questions, entry)), ["action"]);
   assert.deepEqual(ids(reachable(questions, entry, { includeDisabled: true })), ["action", "after_off", "off"]);
+});
+
+test("阈值和抽签开关可读写；阈值越界定位到阈值框", () => {
+  const raw = base("gate", { ...options("none", "reply"), triggers: [{ event: "message_received" }],
+    default_option: "none", threshold: 0.6, sample: true });
+  const [q] = normalizeQuestions([raw]);
+  assert.deepEqual(serializeQuestion(q), raw);
+  q.sample = false;
+  q.threshold = null;
+  assert.equal("threshold" in serializeQuestion(q), false);
+  assert.equal("sample" in serializeQuestion(q), false);
+  q.threshold = 1.2;
+  assert.deepEqual(questionIssues(q, [q], CATALOG).map((i) => i.field), ["threshold"]);
+});
+
+test("每题的规则说明与后端一致：先过线，再挑选，都没过线用默认", () => {
+  const rule = (fields, mode = "model") => probabilityRule(normalizeQuestions([base("q", fields)])[0], mode, (ref) => ref.id || (ref.side === "true" ? "是" : "否"));
+  assert.equal(rule({ ...options("none", "reply"), default_option: "none", threshold: 0.3 }).text,
+    "模型认为「reply」的概率达到 30% 时选它，否则选「none」。");
+  // 是否题设了阈值又没指定默认时，阈值约束「是」。
+  assert.equal(rule({ ...yesNo, threshold: 0.5 }).text, "模型认为「是」的概率达到 50% 时选它，否则选「否」。");
+  const many = { ...options("none", "a", "b"), default_option: "none" };
+  assert.deepEqual(rule({ ...many, threshold: 0.2, sample: true }),
+    { text: "「none」以外的答案，模型概率达到 20% 才能选；过线的答案按「概率 × 权重」抽签；都没过线时选「none」。", picks: true, note: "" });
+  // 只有一个答案能过线时，权重和抽签都不起作用。
+  const single = rule({ ...options("none", "reply"), default_option: "none", threshold: 0.3, sample: true });
+  assert.equal(single.picks, false);
+  assert.match(single.note, /权重和抽签不起作用/);
+  assert.equal(rule({ ...many, threshold: 0.6 }).picks, false);
+  assert.match(rule({ ...options("short", "long"), threshold: 0.4 }).note, /不超过 50% 不起作用/);
+  assert.equal(rule({ ...options("short", "long") }).text, "选模型概率最高的答案。");
+  assert.equal(rule({ ...options("short", "long"), sample: true }).text, "按「模型概率 × 权重」的比例抽签。");
+  assert.equal(rule({ ...options("short", "long"), threshold: 0.9 }, "random").text, "不问判断模型，按权重抽签。");
+});
+
+test("是否题转为选择题时，阈值隐含的默认「否」变成明确的默认选项", () => {
+  const [q] = normalizeQuestions([base("flag", { ...yesNo, threshold: 0.7 })]);
+  const undo = changeType(q, "choice")();
+  assert.equal(q.default_option, q.options[1]);
+  undo();
+  assert.equal(q.default_option, null);
 });

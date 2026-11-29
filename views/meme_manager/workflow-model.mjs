@@ -87,6 +87,51 @@ export function effectiveMode(q, globalMode) {
   return q.decision_mode === "inherit" ? globalMode : q.decision_mode;
 }
 
+// 阈值约束之外、没有答案过线时采用的选项。是否题设了阈值又没指定默认时为「否」，与后端一致。
+export function thresholdFallback(q) {
+  if (q.default_option) return q.default_option;
+  return q.type === "boolean" && q.threshold !== null ? q.sides.false : null;
+}
+
+function percentText(value) {
+  return `${Math.round(value * 1000) / 10}%`;
+}
+
+// 模型判断时本题怎么定答案，与后端 decision_engine._evaluate_answer 一致：
+// 先过线（看模型原始概率，只约束默认以外的答案），再在过线的答案里按「概率 × 权重」取最高或抽签，都没过线用默认。
+// 返回 { text, picks, note }：picks 为假时最多只有一个答案能过线，权重（0 除外）和抽签都不起作用。
+export function probabilityRule(q, globalMode, labelOf = keyOf) {
+  if (effectiveMode(q, globalMode) === "random") return { text: "不问判断模型，按权重抽签。", picks: true, note: "" };
+  const weighted = slotsOf(q).some((ref) => ref.weight !== 1);
+  if (q.threshold === null) {
+    const text = q.sample ? "按「模型概率 × 权重」的比例抽签。"
+      : weighted ? "选「模型概率 × 权重」最高的答案。" : "选模型概率最高的答案。";
+    return { text, picks: true, note: "" };
+  }
+  const pct = percentText(q.threshold);
+  const fallback = thresholdFallback(q);
+  const others = slotsOf(q).filter((ref) => ref !== fallback && ref.weight > 0);
+  const single = !isDynamic(q) && others.length === 1;
+  const picks = !single && q.threshold < 0.5;
+  const pick = !picks ? "" : q.sample ? "过线的答案按「概率 × 权重」抽签；" : "过线的答案里选「概率 × 权重」最高的；";
+  let text;
+  if (fallback && single) {
+    text = `模型认为「${labelOf(others[0])}」的概率达到 ${pct} 时选它，否则选「${labelOf(fallback)}」。`;
+  } else if (fallback) {
+    text = `「${labelOf(fallback)}」以外的答案，模型概率达到 ${pct} 才能选；${pick}都没过线时选「${labelOf(fallback)}」。`;
+  } else {
+    text = `模型概率达到 ${pct} 的答案才能选；${pick}都没过线时不记录答案。`;
+  }
+  let note = "";
+  if (!fallback && !isDynamic(q) && others.length > 1 && q.threshold <= 1 / others.length) {
+    note = `${others.length} 个选项时阈值不超过 ${percentText(1 / others.length)} 不起作用：概率最高的一项总能过线。`;
+  } else if (!picks && (weighted || q.sample)) {
+    note = (single ? "只有一个答案需要过线" : "阈值不低于 50% 时最多只有一个答案能过线")
+      + "，权重和抽签不起作用；权重为 0 仍表示不选。";
+  }
+  return { text, picks, note };
+}
+
 function weightOf(value) {
   return value === undefined || value === null ? 1 : Number(value);
 }
@@ -114,7 +159,9 @@ export function normalizeQuestions(rawList, existing = []) {
       enabled: raw?.enabled !== false,
       type,
       instructions: String(raw?.instructions ?? ""),
-      use_threshold: !!raw?.use_threshold,
+      // 阈值存小数（0～1），null 表示不设阈值；界面按百分比显示。
+      threshold: Number.isFinite(raw?.threshold) ? raw.threshold : null,
+      sample: raw?.sample === true,
       decision_mode: raw?.decision_mode === "model" || raw?.decision_mode === "random" ? raw.decision_mode : "inherit",
       stage: raw?.stage === "post_reply" ? "post_reply" : "pre_reply",
       candidate_source: raw?.candidate_source?.question ? "question"
@@ -211,8 +258,9 @@ export function serializeQuestion(q) {
     enabled: q.enabled,
     type: q.type,
     instructions: q.instructions,
-    use_threshold: q.use_threshold,
   };
+  if (q.threshold !== null) data.threshold = q.threshold;
+  if (q.sample) data.sample = true;
   if (q.type === "choice") {
     data.options = q.options.map((o) => ({ id: o.id.trim(), criteria: o.criteria, weight: o.weight }));
   } else {
@@ -387,6 +435,10 @@ function weightError(value) {
   return !Number.isFinite(value) || value < 0 || value > 100;
 }
 
+function thresholdError(value) {
+  return value !== null && (!Number.isFinite(value) || value < 0 || value > 1);
+}
+
 function triggerKey(t) {
   return t.event ? `event:${t.event}` : t.option;
 }
@@ -416,6 +468,7 @@ export function questionIssues(q, questions, catalog, labelOf = keyOf) {
       issues.push({ o: slotIndex(q, ref), field: "weight", message: `${name}的选项「${labelOf(ref)}」权重必须是 0 到 100 之间的数字` });
     }
   }
+  if (thresholdError(q.threshold)) issues.push({ field: "threshold", message: `${name}的阈值必须是 0% 到 100% 之间的数字` });
   if (slots.length && slots.every((ref) => !weightError(ref.weight)) && !slots.some((ref) => ref.weight > 0)) {
     issues.push({ o: slotIndex(q, slots[0]), field: "weight", message: `${name}至少需要一个权重大于 0 的选项` });
   }
@@ -605,10 +658,13 @@ function toChoice(q) {
     ref.id = labels[key][0];
     ref.criteria = labels[key][1];
   }
+  const implicit = q.threshold !== null && !q.default_option;
+  if (implicit) q.default_option = sides.false;
   q.type = "choice";
   q.options = [sides.true, sides.false];
   q.sides = null;
   return () => {
+    if (implicit) q.default_option = null;
     for (const key of ["true", "false"]) {
       const ref = sides[key];
       delete ref.id;

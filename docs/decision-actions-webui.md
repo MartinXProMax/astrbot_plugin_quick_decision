@@ -137,8 +137,9 @@
 | 控件 | 字段 | 说明文字 |
 | --- | --- | --- |
 | 本题决策 | `decision_mode` | 继承默认 / 模型判断 / 按权重随机 |
-| 使用插件判断阈值 | `use_threshold` | 沿用现有说明 |
-| 没有有效答案时记为 | `default_option` | “只写进日志，不执行该选项的动作，也不触发接着问。”不列 `*` |
+| 阈值（%） | `threshold` | 只在模型判断时显示，留空表示不设。旁注写明看原始概率、在权重之前，以及约束哪些答案、没过线时选什么 |
+| 按概率抽签 | `sample` | 只在模型判断时显示。“关闭时选「模型概率 × 权重」最高的答案；打开后按它的比例抽签。只在过线的答案之间进行。” |
+| 没有有效答案时记为 | `default_option` | “判断失败或答案无效时只写进日志，不执行该选项的动作，也不触发接着问；设了阈值、没有答案过线时，按选中它处理。”不列 `*` |
 | 私聊收到消息时直接采用 | `private_default` | “不问判断模型，按选中该项执行动作并触发接着问。”只在本题会在私聊收到消息时提问才显示 |
 | 判断模型可能输出的别名 | `aliases` | 别名 → 选项的键值列表。仅在已有别名时显示，新建题不提供入口 |
 
@@ -148,7 +149,7 @@
 
 ```js
 question = {
-  id, enabled, type, instructions, use_threshold,
+  id, enabled, type, instructions, threshold /* 0～1 或 null */, sample,
   decision_mode: "inherit" | "model" | "random",
   stage: "pre_reply" | "post_reply",
   candidate_source, requires_candidates, scenes: [],

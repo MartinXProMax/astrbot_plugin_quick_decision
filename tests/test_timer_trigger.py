@@ -274,7 +274,7 @@ class TimerTriggerTests(unittest.IsolatedAsyncioTestCase):
             save_config_async = save_config
         self.plugin.config = Config(self.plugin.config)
         graph = [timer_question(), timer_question("daily", daily_time="08:00")]
-        payload = dict(version=8, decision_questions=graph)
+        payload = dict(version=web_api.EDITOR_VERSION, decision_questions=graph)
         request = SimpleNamespace(method="POST", json=AsyncMock(return_value=payload))
         with patch.object(web_api, "request", request), patch.object(web_api, "json_response", side_effect=lambda value: value):
             saved = await self.plugin.web_decision_config()

@@ -1144,13 +1144,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             silent = "，未加载任何问题，本插件不会发言" if not settings.decision_questions else ""
             lines.append(f"判断问题配置：{warning}{silent}")
         if settings.decision_mode == "model":
-            lines.extend(
-                [
-                    "判断提供商：" + (settings.decision_provider_id or "（默认，需先在 WebUI 配置）"),
-                    f"判断阈值：{settings.choice_threshold}",
-                    f"判断选项温度：{settings.choice_temperature}",
-                ]
-            )
+            lines.append("判断提供商：" + (settings.decision_provider_id or "（默认，需先在 WebUI 配置）"))
         runtime = self.sessions.get(event.unified_msg_origin)
         result = runtime.last_decision if runtime else None
         if result:

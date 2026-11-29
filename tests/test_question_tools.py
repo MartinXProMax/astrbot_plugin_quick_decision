@@ -10,13 +10,17 @@ from unittest.mock import AsyncMock, patch
 from test_v11_config import DecisionBooleanAnswer, DecisionChoiceAnswer  # isort: skip
 
 from astrbot_plugin_quick_decision.config_util import (
+    WORKFLOW_VERSION,
     PluginSettings,
+    default_graph,
     default_decision_questions,
     default_questions,
     legacy_questions,
     load_questions,
+    migrate_probability,
 )
 from astrbot_plugin_quick_decision.decision_engine import ask_decision
+from engine_helpers import _parse_answers
 from astrbot_plugin_quick_decision.decision_tools import run_tools
 from astrbot_plugin_quick_decision.session_store import SessionStore
 
@@ -168,7 +172,8 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(message, warning)
 
     def test_legacy_invalid_configs_keep_the_old_defaults(self):
-        expected = [q.to_dict() for q in default_questions(default_decision_questions())]
+        # 旧默认题读入后，「使用插件判断阈值」换算成 50% 阈值。
+        expected = [q.to_dict() for q in migrate_probability(default_questions(default_decision_questions()))]
         for old in ("{}", {}, [{"id": "action", "type": "boolean", "instructions": "旧问题"}]):
             with self.subTest(old=old):
                 loaded, warning = load_questions(old)
@@ -262,3 +267,67 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(second["tool_calls"], [])
             self.assertEqual(first["raw"], {"p": 0.5})
             self.assertEqual(first["tool_calls"], [{"status": "failed"}])
+
+
+class ProbabilityConfigTests(unittest.TestCase):
+    """版本 7 按题设置阈值和抽签；读入旧版本时，把原来的全局阈值和温度换算到每道题。"""
+
+    @staticmethod
+    def old_graph(**boolean):
+        gate = {"id": "gate", "type": "choice", "instructions": "说话？", "use_threshold": True,
+                "triggers": [{"event": "message_received"}],
+                "options": [{"id": "none", "criteria": "不说"}, {"id": "reply", "criteria": "说"}],
+                "actions": {"reply": [{"tool": "request_reply"}]}, "default_option": "none"}
+        flag = {"id": "flag", "type": "boolean", "instructions": "配图？", "use_threshold": True,
+                "triggers": [{"question": "gate", "option": "reply"}], "actions": {}, **boolean}
+        plain = {"id": "plain", "type": "boolean", "instructions": "追问？",
+                 "triggers": [{"question": "gate", "option": "reply"}], "actions": {}}
+        return {"version": 6, "questions": [gate, flag, plain]}
+
+    def test_old_global_threshold_moves_onto_the_questions_that_used_it(self):
+        questions = {q.id: q for q in PluginSettings({"choice_threshold": 0.7,
+                                                      "decision_questions": self.old_graph()}).decision_questions}
+        self.assertEqual({key: q.threshold for key, q in questions.items()}, {"gate": 0.7, "flag": 0.7, "plain": None})
+        self.assertFalse(any(q.use_threshold for q in questions.values()))
+        self.assertNotIn("use_threshold", questions["gate"].to_dict())
+
+    def test_weighted_threshold_boolean_becomes_an_equivalent_threshold(self):
+        # 旧规则：勾了阈值的是否题一改权重就不看阈值，「是」的概率 × 权重不低于「否」时判为是。
+        for weights in ((3, 1), (1, 4), (0, 1), (2, 0)):
+            with self.subTest(weights=weights):
+                graph = self.old_graph(true_weight=weights[0], false_weight=weights[1])
+                settings = PluginSettings({"choice_threshold": 0.9, "decision_questions": graph})
+                flag = next(q for q in settings.decision_questions if q.id == "flag")
+                self.assertEqual((flag.true_weight, flag.false_weight), tuple(float(w > 0) for w in weights))
+                for p in (0.01, 0.1, 0.2, 0.3, 0.45, 0.55, 0.7, 0.85, 0.99):
+                    before = p * weights[0] >= (1 - p) * weights[1] and weights[0] > 0
+                    result = _parse_answers({"gate": DecisionChoiceAnswer(choice="reply", probability=1, probabilities={"none": 0, "reply": 1}, confidence=1),
+                                             "flag": DecisionBooleanAnswer(probability=p)},
+                                            scene="group_passive", settings=settings, memes=[])
+                    self.assertEqual(result.answers["flag"], before, p)
+
+    def test_version_7_reads_per_question_settings_and_ignores_the_old_globals(self):
+        saved = {"version": WORKFLOW_VERSION, "questions": [q.to_dict() for q in default_graph()]}
+        loaded = PluginSettings({"choice_threshold": 0.9, "choice_temperature": 1, "decision_questions": saved})
+        self.assertEqual([q.to_dict() for q in loaded.decision_questions], saved["questions"])
+        thresholds = {q.id: q.threshold for q in default_graph() if q.threshold is not None}
+        self.assertEqual(thresholds, dict.fromkeys(
+            ("action", "idle_action", "address_message", "use_meme", "meme_id", "use_voice"), 0.5))
+        self.assertFalse(any(q.sample for q in default_graph()))
+
+    def test_version_7_rejects_the_old_flag_and_invalid_values(self):
+        base = default_graph()[0].to_dict()
+        for field, value, message in (
+            ("use_threshold", True, "use_threshold 已停用"),
+            ("threshold", 1.5, "阈值"), ("threshold", True, "阈值"), ("threshold", "0.5", "阈值"),
+            ("threshold", float("nan"), "阈值"), ("sample", "yes", "sample"),
+        ):
+            with self.subTest(field=field, value=value):
+                question = {**base, field: value}
+                questions, error = load_questions({"version": WORKFLOW_VERSION, "questions": [question]}, strict=True)
+                self.assertEqual(questions, [])
+                self.assertIn(message, error)
+        accepted, error = load_questions({"version": WORKFLOW_VERSION, "questions": [{**base, "threshold": 0, "sample": True}]},
+                                         strict=True)
+        self.assertIsNone(error)
+        self.assertEqual((accepted[0].threshold, accepted[0].sample), (0.0, True))
