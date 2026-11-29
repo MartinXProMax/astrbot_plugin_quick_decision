@@ -37,7 +37,17 @@ from .models import (
     ToolCall,
     decision_log_context,
 )
-from .workflow_actions import ACTIONS, VOICE_TOOLS, default_event, iter_actions, migrate_actions
+from .workflow_actions import (
+    ACTIONS,
+    VOICE_TOOLS,
+    asked_before_reply,
+    default_event,
+    is_entry,
+    iter_actions,
+    migrate_actions,
+    reachable_ids,
+    scene_matches,
+)
 
 Question = DecisionBooleanQuestion | DecisionChoiceQuestion
 
@@ -266,14 +276,11 @@ def has_on_match_actions(
 ) -> bool:
     """判断本轮可达的问题是否可能产生判断后立即执行的发图动作。"""
     configured, _ = migrate_actions(configured)
-    event = trigger_event or default_event(scene)
     by_id = {question.id: question for question in configured}
-    enabled = {
-        question.id: question
+    enabled = [
+        question
         for question in configured
-        if question.enabled
-        and question.stage == "pre_reply"
-        and (not question.scenes or scene in question.scenes)
+        if asked_before_reply(question, scene)
         and (
             candidate_available is None
             or (
@@ -286,23 +293,8 @@ def has_on_match_actions(
             or catalog_name(question.candidate_source) == "options"
             or candidate_available.get(candidate_type(question, by_id), False)
         )
-    }
-    reachable = set()
-    changed = True
-    while changed:
-        changed = False
-        for question in enabled.values():
-            if question.id in reachable:
-                continue
-            parent_id = source_question(question.candidate_source)
-            if parent_id and parent_id not in reachable:
-                continue
-            if any(trigger.get("question") in reachable or (
-                trigger.get("event") == event
-                and (timer_roots is None or event != "timer_elapsed" or question.id in timer_roots)
-            ) for trigger in question.triggers or []):
-                reachable.add(question.id)
-                changed = True
+    ]
+    reachable = reachable_ids(enabled, trigger_event or default_event(scene), timer_roots)
     return any(
         question.id in reachable
         and any(
@@ -310,7 +302,7 @@ def has_on_match_actions(
             and action.get("when", "on_match") == "on_match"
             for action in iter_actions(question.actions)
         )
-        for question in enabled.values()
+        for question in enabled
     )
 
 
@@ -375,7 +367,7 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
     by_id = {question.id: question for question in configured}
     successors = {}
     for child in configured:
-        if not child.enabled or (child.scenes and scene not in child.scenes) or (
+        if not child.enabled or not scene_matches(child, scene) or (
             child.requires_candidates and not available.get(child.requires_candidates, False)
         ) or (
             catalog_name(child.candidate_source) != "options"
@@ -389,13 +381,11 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
     for item in configured:
         if not item.enabled or (stage is not None and item.stage != stage):
             continue
-        in_scene = not item.scenes or scene in item.scenes
+        in_scene = scene_matches(item, scene)
         parents = [(t["question"], t["option"], t.get("ask_with_parent", False))
                    for t in item.triggers if "question" in t and in_scene]
         root_event = "reply_generated" if item.stage == "post_reply" else event
-        root = in_scene and any(t.get("event") == root_event for t in item.triggers)
-        if root_event == "timer_elapsed" and timer_roots is not None:
-            root = root and item.id in timer_roots
+        root = in_scene and any(is_entry(item, t, root_event, timer_roots) for t in item.triggers)
         if not in_scene and all("event" in t for t in item.triggers):
             continue
         fixed = item.private_default if scene == "private_passive" else ""

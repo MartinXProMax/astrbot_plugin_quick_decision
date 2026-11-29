@@ -37,6 +37,44 @@ def iter_actions(actions):
     return (action for slot in (actions or {}).values() for action in slot)
 
 
+def scene_matches(question, scene) -> bool:
+    """题在该场景生效：没有限定场景，或场景在列表里。"""
+    return not question.scenes or scene in question.scenes
+
+
+def asked_before_reply(question, scene) -> bool:
+    """启用、在正文生成前提问、且在该场景生效的题。"""
+    return question.enabled and question.stage == "pre_reply" and scene_matches(question, scene)
+
+
+def is_entry(question, trigger, event, timer_roots=None) -> bool:
+    """这条生效条件让题成为本轮入口：事件对得上；定时回合只认本轮到期的定时题。"""
+    return trigger.get("event") == event and (
+        event != "timer_elapsed" or timer_roots is None or question.id in timer_roots
+    )
+
+
+def reachable_ids(questions, event, timer_roots=None) -> set[str]:
+    """从本轮入口沿上游条件可能走到的题 id，不看上游选中哪个选项。
+
+    questions 是本轮可能提问的题。读取上游候选的题要等来源题可达：来源没被问到时它拿不到候选，与运行时一致。
+    """
+    reachable = set()
+    changed = True
+    while changed:
+        changed = False
+        for q in questions:
+            if q.id in reachable:
+                continue
+            source = source_question(q.candidate_source)
+            if source and source not in reachable:
+                continue
+            if any(t.get("question") in reachable or is_entry(q, t, event, timer_roots) for t in q.triggers or []):
+                reachable.add(q.id)
+                changed = True
+    return reachable
+
+
 def timer_voice_ready(questions) -> bool:
     """定时回合能否判断发语音还是文字。
 
@@ -46,14 +84,7 @@ def timer_voice_ready(questions) -> bool:
     """
     questions, _ = migrate_actions(questions)
     enabled = [q for q in questions if q.enabled and q.stage == "pre_reply"]
-    reachable = {q.id for q in enabled if any(t.get("event") == "timer_elapsed" for t in q.triggers or [])}
-    changed = True
-    while changed:
-        changed = False
-        for q in enabled:
-            if q.id not in reachable and any(t.get("question") in reachable for t in q.triggers or []):
-                reachable.add(q.id)
-                changed = True
+    reachable = reachable_ids(enabled, "timer_elapsed")
     speak = [(q.id, key) for q in enabled if q.id in reachable
              for key, actions in (q.actions or {}).items() if any(a.get("tool") == "request_reply" for a in actions)]
     if not speak:

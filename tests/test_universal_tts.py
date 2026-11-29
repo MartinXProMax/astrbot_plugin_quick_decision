@@ -794,6 +794,15 @@ class VoiceQuestionTests(unittest.IsolatedAsyncioTestCase):
         voice = next(q for q in wired if q["id"] == "use_voice")
         voice["triggers"] = [*voice["triggers"], {"question": "timer_speak", "option": "true", "ask_with_parent": True}]
         self.assertTrue(timer_voice_ready(load([*wired, timer])))
+        # 候选来源题只在收到消息时提问，定时回合拿不到候选，这道题不会发言，也就不要求它接语音题。
+        orphan = {"id": "timer_pick", "type": "choice", "instructions": "定时发哪张？",
+                  "triggers": [{"event": "timer_elapsed", "interval_seconds": 3600}],
+                  "candidate_source": {"question": "meme_category"},
+                  "options": [{"id": "none", "criteria": "不发"}, {"id": "*", "criteria": "{描述}"}],
+                  "actions": {"*": [{"tool": "request_reply"}]}}
+        loaded = load([*graph, orphan])
+        self.assertIn("timer_pick", [q.id for q in loaded])
+        self.assertTrue(timer_voice_ready(loaded))
 
     def test_voice_questions_are_default_questions(self):
         defaults = [q["id"] for q in web_api.v8_default_questions()]

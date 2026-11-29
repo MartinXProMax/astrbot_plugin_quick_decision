@@ -74,7 +74,7 @@ from .reply_generator import (
 from .session_store import SessionStore
 from .tts_adapter import UniversalTTSAdapter, has_record
 from .web_api import WebApiMixin
-from .workflow_actions import iter_actions
+from .workflow_actions import asked_before_reply, iter_actions
 
 PLUGIN_NAME = "astrbot_plugin_quick_decision"
 LOG_TEXT_LIMIT = 120
@@ -323,26 +323,15 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         messages = self.sessions.recent_messages(
             profile.umo, settings.context_message_limit
         )
-        immediate_actions, memes = self._immediate_actions(settings, scene, messages) if skip_reason else (False, None)
-        if skip_reason and not immediate_actions:
+        memes = self._round_memes(settings, scene, messages, skip_reason)
+        if memes is None:
             runtime.consumed_seq = max(runtime.consumed_seq, seen)
-            result = DecisionResult(
-                scene=scene,
-                trigger_event="message_received",
-                decision_mode=settings.decision_mode,
-                raw={"skip_reason": skip_reason},
-            )
-            result.dry_run = settings.dry_run
-            runtime.last_decision = result
-            await self._log_decision(profile, result)
-            logger.info("%s：%s", skip_reason, profile.umo)
+            await self._log_skip(settings, runtime, scene, "message_received", skip_reason)
             event.stop_event()
             return
 
         # 决策进行中若仍有新消息，最多再判断两次，保证只发出一轮回复。
         result: DecisionResult | None = None
-        if memes is None:
-            memes = self._meme_candidates(settings)
         voice_available = await self._voice_available(scene, profile.umo)
         for _ in range(3):
             seen = runtime.seq
@@ -563,20 +552,37 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 await self._update_log_reply(result, reply_text, complete=result.text_sent is True)
                 self.sessions.mark_proactive(profile.umo)
 
-    def _immediate_actions(self, settings, scene, messages, **trigger):
-        """不能发言的回合是否仍有判断后立即发图的动作要跑；返回（是否有，读过的表情候选或 None）。
+    def _round_memes(self, settings, scene, messages, skip_reason, **trigger):
+        """本轮的表情候选；为 None 时本轮不判断、直接跳过。
 
-        先只看判断图，可能有时才读表情候选并按候选是否存在再判断一次。
+        有 skip_reason（不能发言）时，只有仍有判断后立即发图的动作要跑才判断：先只看判断图，
+        可能有时才读表情候选，并按候选是否存在再看一次。
         """
+        if not skip_reason:
+            return self._meme_candidates(settings)
         if not has_on_match_actions(settings.decision_questions, scene, **trigger):
-            return False, None
+            return None
         memes = self._meme_candidates(settings)
         available = {
             "memes": bool(memes),
             "meme_categories": bool(memes),
             "recent_messages": any(item.role == "user" and item.message_id for item in messages),
         }
-        return has_on_match_actions(settings.decision_questions, scene, candidate_available=available, **trigger), memes
+        return memes if has_on_match_actions(settings.decision_questions, scene, candidate_available=available,
+                                             **trigger) else None
+
+    def _skip_result(self, settings, runtime, scene, trigger_event, reason) -> DecisionResult:
+        """不判断就结束的回合，记为本会话最近一次决策：/decision status 能看到跳过原因。"""
+        runtime.last_decision = DecisionResult(
+            scene=scene, trigger_event=trigger_event, decision_mode=settings.decision_mode,
+            raw={"skip_reason": reason}, dry_run=settings.dry_run,
+        )
+        return runtime.last_decision
+
+    async def _log_skip(self, settings, runtime, scene, trigger_event, reason, *, timer_roots=None) -> None:
+        result = self._skip_result(settings, runtime, scene, trigger_event, reason)
+        await self._log_decision(runtime.profile, result, timer_roots=timer_roots)
+        logger.info("%s：%s", reason, runtime.profile.umo)
 
     def _meme_candidates(self, settings):
         # 在「外部插件」中停用后视同表情包管理器不可用，选表情的问题因没有候选而跳过。
@@ -745,7 +751,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             timers = {
                 (q.id, t.get("interval_seconds"), t.get("daily_time")): t
                 for q in settings.decision_questions
-                if q.enabled and q.stage == "pre_reply" and (not q.scenes or scene in q.scenes)
+                if asked_before_reply(q, scene)
                 for t in q.triggers or [] if t.get("event") == "timer_elapsed"
             }
             runtime.timer_due = {key: due for key, due in runtime.timer_due.items() if key in timers}
@@ -785,10 +791,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 # 不能开口、也没有命中即执行的动作：本段冷场到此为止，不起回合，也不写跳过日志；
                 # 仍记为本会话最近一次决策，/decision status 能看到冷场被跳过。
                 self.sessions.mark_silence_evaluated(profile.umo)
-                runtime.last_decision = DecisionResult(
-                    scene=scene, trigger_event="silence_elapsed", decision_mode=settings.decision_mode,
-                    raw={"skip_reason": reason}, dry_run=settings.dry_run,
-                )
+                self._skip_result(settings, runtime, scene, "silence_elapsed", reason)
                 continue
             if len(self._proactive_tasks) >= PROACTIVE_CONCURRENCY:
                 continue
@@ -821,24 +824,11 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         messages = self.sessions.recent_messages(
             profile.umo, settings.context_message_limit
         )
-        immediate_actions, memes = (
-            self._immediate_actions(settings, scene, messages, trigger_event=trigger_event, timer_roots=timer_roots)
-            if limit_reason else (False, None)
-        )
-        if limit_reason and not immediate_actions:
-            result = DecisionResult(
-                scene=scene,
-                trigger_event=trigger_event,
-                decision_mode=settings.decision_mode,
-                raw={"skip_reason": limit_reason},
-            )
-            result.dry_run = settings.dry_run
-            runtime.last_decision = result
-            await self._log_decision(profile, result, timer_roots=timer_roots)
-            logger.info("%s：%s", limit_reason, profile.umo)
-            return
+        memes = self._round_memes(settings, scene, messages, limit_reason, trigger_event=trigger_event,
+                                  timer_roots=timer_roots)
         if memes is None:
-            memes = self._meme_candidates(settings)
+            await self._log_skip(settings, runtime, scene, trigger_event, limit_reason, timer_roots=timer_roots)
+            return
         result = await ask_decision(
             self.context,
             settings=settings,

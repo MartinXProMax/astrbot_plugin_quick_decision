@@ -2092,21 +2092,6 @@ const SETTINGS_MESSAGES = {
   error: "保存失败",
 };
 
-function settingChanges() {
-  return sm.changedValues(settingsState.fields, settingsState.values, settingsState.saved);
-}
-
-function settingsDirty() {
-  return settingsState.loaded && Object.keys(settingChanges()).length > 0;
-}
-
-function setSettingsSaveState(kind, text) {
-  $("settings-savebar").dataset.state = kind;
-  $("settings-msg").textContent = text || SETTINGS_MESSAGES[kind] || "";
-  $("settings-discard").hidden = kind === "saving" || !settingsDirty();
-  $("settings-save").disabled = kind === "saving" || !settingsState.loaded;
-}
-
 function markSettingRow(row, changed, error) {
   row.classList.toggle("is-changed", changed);
   row.classList.toggle("has-error", !!error);
@@ -2115,16 +2100,96 @@ function markSettingRow(row, changed, error) {
   note.textContent = error;
 }
 
-// 标出改过和无效的项，并刷新保存栏。只改类名和文字，不重建输入框。
-function updateSettingsDirty() {
-  if (settingsState.saving) return;
-  const changes = settingChanges();
-  for (const field of settingsState.fields) {
-    const row = $("settings-sections").querySelector(`.set-row[data-key="${field.key}"]`);
-    if (row) markSettingRow(row, Object.hasOwn(changes, field.key), sm.fieldError(field, settingsState.values[field.key]));
+// 「插件设置」和「外部插件」两页共用的改动对比、保存栏和读写。
+// store 是该页的状态；fields() 给出一维字段列表，flat(values) 把该页的值展开成按字段 key 的一维对象；
+// 页面元素按 prefix 取（<prefix>-savebar / -msg / -discard / -save / -form），list 是放设置行的容器。
+function formPage({ prefix, list, name, endpoint, store, fields, flat, apply, render, payload = (changes) => changes, afterSave }) {
+  const changes = () => sm.changedValues(fields(), flat(store.values), flat(store.saved));
+  const dirty = () => store.loaded && Object.keys(changes()).length > 0;
+  const rowOf = (key) => $(list).querySelector(`.set-row[data-key="${key}"]`);
+
+  function setSaveState(kind, text) {
+    $(`${prefix}-savebar`).dataset.state = kind;
+    $(`${prefix}-msg`).textContent = text || SETTINGS_MESSAGES[kind] || "";
+    $(`${prefix}-discard`).hidden = kind === "saving" || !dirty();
+    $(`${prefix}-save`).disabled = kind === "saving" || !store.loaded;
   }
-  if (Object.keys(changes).length) setSettingsSaveState("dirty", sm.describeChanges(settingsState.fields, changes));
-  else if (["dirty", "error"].includes($("settings-savebar").dataset.state)) setSettingsSaveState("clean");
+
+  // 标出改过和无效的项，并刷新保存栏。只改类名和文字，不重建输入框。
+  function update() {
+    if (store.saving) return;
+    const all = fields();
+    const values = flat(store.values);
+    const changed = changes();
+    for (const field of all) {
+      const row = rowOf(field.key);
+      if (row) markSettingRow(row, Object.hasOwn(changed, field.key), sm.fieldError(field, values[field.key]));
+    }
+    if (Object.keys(changed).length) setSaveState("dirty", sm.describeChanges(all, changed));
+    else if (["dirty", "error"].includes($(`${prefix}-savebar`).dataset.state)) setSaveState("clean");
+  }
+
+  async function load() {
+    try {
+      apply(await bridge.apiGet(endpoint));
+      setSaveState("clean");
+    } catch (error) {
+      if (!store.loaded) {
+        $(list).replaceChildren(h("p", { class: "log-error" }, `读取${name}失败：${error.message}。可以稍后点刷新重试。`));
+      }
+      setSaveState("error", `读取${name}失败：${error.message}`);
+    }
+  }
+
+  async function reload() {
+    if (dirty()) {
+      setSaveState("dirty", "有未保存的更改，刷新时保留了你的编辑");
+      return;
+    }
+    await load();
+  }
+
+  async function save() {
+    if (store.saving || !store.loaded) return;
+    const changed = changes();
+    if (!Object.keys(changed).length) {
+      setSaveState("clean");
+      return;
+    }
+    const invalid = fields().find((field) => Object.hasOwn(changed, field.key) && sm.fieldError(field, changed[field.key]));
+    if (invalid) {
+      setSaveState("error", `「${invalid.label}」${sm.fieldError(invalid, changed[invalid.key])}`);
+      const row = rowOf(invalid.key);
+      row?.scrollIntoView({ block: "center", behavior: "smooth" });
+      row?.querySelector("input, button")?.focus({ preventScroll: true });
+      return;
+    }
+    store.saving = true;
+    setSaveState("saving");
+    // 保存期间锁住表单，避免返回的配置覆盖正在输入的内容。
+    $(`${prefix}-form`).disabled = true;
+    try {
+      const data = await bridge.apiPost(endpoint, { changes: payload(changed) });
+      store.saving = false;
+      apply(data);
+      setSaveState("saved");
+      afterSave?.(changed);
+      await loadStatus();
+    } catch (error) {
+      setSaveState("error", `保存失败：${error.message}`);
+    } finally {
+      store.saving = false;
+      $(`${prefix}-form`).disabled = false;
+    }
+  }
+
+  function discard() {
+    store.values = structuredClone(store.saved);
+    render();
+    setSaveState("clean");
+  }
+
+  return { dirty, update, reload, save, discard };
 }
 
 // 一行设置读写哪份状态：「插件设置」页和「外部插件」页各自提供。
@@ -2135,7 +2200,7 @@ function settingBinding(field) {
     value: settingsState.values[field.key],
     set: (next) => {
       settingsState.values[field.key] = next;
-      updateSettingsDirty();
+      settingsPage.update();
     },
   };
 }
@@ -2226,7 +2291,7 @@ function renderSettings() {
       h("div", { class: "block-head" }, h("h2", null, section.title)),
       section.hint && h("p", { class: "hint" }, section.hint),
       h("div", { class: "set-list" }, section.fields.map((field) => renderSettingRow(field, settingBinding(field)))))));
-  updateSettingsDirty();
+  settingsPage.update();
 }
 
 function applySettings(data) {
@@ -2238,60 +2303,16 @@ function applySettings(data) {
   renderSettings();
 }
 
-async function loadSettings() {
-  try {
-    applySettings(await bridge.apiGet("settings"));
-    setSettingsSaveState("clean");
-  } catch (error) {
-    if (!settingsState.loaded) {
-      $("settings-sections").replaceChildren(h("p", { class: "log-error" }, `读取插件设置失败：${error.message}。可以稍后点刷新重试。`));
-    }
-    setSettingsSaveState("error", `读取插件设置失败：${error.message}`);
-  }
-}
-
-async function saveSettings() {
-  if (settingsState.saving || !settingsState.loaded) return;
-  const changes = settingChanges();
-  if (!Object.keys(changes).length) {
-    setSettingsSaveState("clean");
-    return;
-  }
-  const invalid = settingsState.fields.find((field) => Object.hasOwn(changes, field.key) && sm.fieldError(field, changes[field.key]));
-  if (invalid) {
-    setSettingsSaveState("error", `「${invalid.label}」${sm.fieldError(invalid, changes[invalid.key])}`);
-    const row = $("settings-sections").querySelector(`.set-row[data-key="${invalid.key}"]`);
-    row?.scrollIntoView({ block: "center", behavior: "smooth" });
-    row?.querySelector("input, button")?.focus({ preventScroll: true });
-    return;
-  }
-  settingsState.saving = true;
-  setSettingsSaveState("saving");
-  // 保存期间锁住表单，避免返回的配置覆盖正在输入的内容。
-  $("settings-form").disabled = true;
-  try {
-    const data = await bridge.apiPost("settings", { changes });
-    settingsState.saving = false;
-    applySettings(data);
-    setSettingsSaveState("saved");
+const settingsPage = formPage({
+  prefix: "settings", list: "settings-sections", name: "插件设置", endpoint: "settings", store: settingsState,
+  fields: () => settingsState.fields, flat: (values) => values, apply: applySettings, render: renderSettings,
+  afterSave: (changes) => {
     if (Object.hasOwn(changes, "decision_provider_id")) {
       $("provider-test-result").textContent = "";
       $("provider-test-result").className = "status-hint";
     }
-    await loadStatus();
-  } catch (error) {
-    setSettingsSaveState("error", `保存失败：${error.message}`);
-  } finally {
-    settingsState.saving = false;
-    $("settings-form").disabled = false;
-  }
-}
-
-function onDiscardSettings() {
-  settingsState.values = { ...settingsState.saved };
-  renderSettings();
-  setSettingsSaveState("clean");
-}
+  },
+});
 
 // ---------- 外部插件 ----------
 
@@ -2307,34 +2328,6 @@ function flatPluginValues(groups) {
   return Object.fromEntries(pluginFields().map((field) => [field.key, groups[field.plugin.id]?.[field.name]]));
 }
 
-function pluginChanges() {
-  return sm.changedValues(pluginFields(), flatPluginValues(pluginState.values), flatPluginValues(pluginState.saved));
-}
-
-function pluginsDirty() {
-  return pluginState.loaded && Object.keys(pluginChanges()).length > 0;
-}
-
-function setPluginsSaveState(kind, text) {
-  $("plugins-savebar").dataset.state = kind;
-  $("plugins-msg").textContent = text || SETTINGS_MESSAGES[kind] || "";
-  $("plugins-discard").hidden = kind === "saving" || !pluginsDirty();
-  $("plugins-save").disabled = kind === "saving" || !pluginState.loaded;
-}
-
-function updatePluginsDirty() {
-  if (pluginState.saving) return;
-  const fields = pluginFields();
-  const values = flatPluginValues(pluginState.values);
-  const changes = pluginChanges();
-  for (const field of fields) {
-    const row = $("plugins-list").querySelector(`.set-row[data-key="${field.key}"]`);
-    if (row) markSettingRow(row, Object.hasOwn(changes, field.key), sm.fieldError(field, values[field.key]));
-  }
-  if (Object.keys(changes).length) setPluginsSaveState("dirty", sm.describeChanges(fields, changes));
-  else if (["dirty", "error"].includes($("plugins-savebar").dataset.state)) setPluginsSaveState("clean");
-}
-
 function pluginBinding(plugin, field) {
   const key = `${plugin.id}.${field.key}`;
   return {
@@ -2343,7 +2336,7 @@ function pluginBinding(plugin, field) {
     value: pluginState.values[plugin.id]?.[field.key],
     set: (next) => {
       pluginState.values[plugin.id][field.key] = next;
-      updatePluginsDirty();
+      pluginsPage.update();
     },
   };
 }
@@ -2490,7 +2483,7 @@ function renderPlugins() {
   for (const card of $("plugins-list").querySelectorAll("[data-plugin]")) {
     if (open.has(card.dataset.plugin)) card.querySelector("details.tips")?.setAttribute("open", "");
   }
-  updatePluginsDirty();
+  pluginsPage.update();
 }
 
 // 判断配置里有启用的题依赖已停用或未对接的插件时，在判断配置页顶部提示。
@@ -2521,66 +2514,18 @@ function applyPlugins(data) {
   renderPluginNotice();
 }
 
-async function loadPlugins() {
-  try {
-    applyPlugins(await bridge.apiGet("external-plugins"));
-    setPluginsSaveState("clean");
-  } catch (error) {
-    if (!pluginState.loaded) {
-      $("plugins-list").replaceChildren(h("p", { class: "log-error" }, `读取外部插件失败：${error.message}。可以稍后点刷新重试。`));
+const pluginsPage = formPage({
+  prefix: "plugins", list: "plugins-list", name: "外部插件", endpoint: "external-plugins", store: pluginState,
+  fields: pluginFields, flat: flatPluginValues, apply: applyPlugins, render: renderPlugins,
+  // 后端按适配器 ID 分组接收改动。
+  payload: (changes) => {
+    const grouped = {};
+    for (const field of pluginFields()) {
+      if (Object.hasOwn(changes, field.key)) (grouped[field.plugin.id] ??= {})[field.name] = changes[field.key];
     }
-    setPluginsSaveState("error", `读取外部插件失败：${error.message}`);
-  }
-}
-
-async function savePlugins() {
-  if (pluginState.saving || !pluginState.loaded) return;
-  const changes = pluginChanges();
-  if (!Object.keys(changes).length) {
-    setPluginsSaveState("clean");
-    return;
-  }
-  const fields = pluginFields();
-  const invalid = fields.find((field) => Object.hasOwn(changes, field.key) && sm.fieldError(field, changes[field.key]));
-  if (invalid) {
-    setPluginsSaveState("error", `「${invalid.label}」${sm.fieldError(invalid, changes[invalid.key])}`);
-    return;
-  }
-  const grouped = {};
-  for (const field of fields) {
-    if (Object.hasOwn(changes, field.key)) (grouped[field.plugin.id] ??= {})[field.name] = changes[field.key];
-  }
-  pluginState.saving = true;
-  setPluginsSaveState("saving");
-  $("plugins-form").disabled = true;
-  try {
-    const data = await bridge.apiPost("external-plugins", { changes: grouped });
-    pluginState.saving = false;
-    applyPlugins(data);
-    setPluginsSaveState("saved");
-    await loadStatus();
-  } catch (error) {
-    setPluginsSaveState("error", `保存失败：${error.message}`);
-  } finally {
-    pluginState.saving = false;
-    $("plugins-form").disabled = false;
-  }
-}
-
-function onDiscardPlugins() {
-  pluginState.values = Object.fromEntries(Object.entries(pluginState.saved).map(([id, values]) => [id, { ...values }]));
-  renderPlugins();
-  setPluginsSaveState("clean");
-}
-
-async function reloadPlugins() {
-  if (pluginsDirty()) {
-    setPluginsSaveState("dirty", "有未保存的更改，刷新时保留了你的编辑");
-    renderPlugins();
-    return;
-  }
-  await loadPlugins();
-}
+    return grouped;
+  },
+});
 
 function addPluginDefaults(plugin) {
   if (!state.loaded) return;
@@ -2638,21 +2583,13 @@ async function reloadDecisionConfig() {
   }
 }
 
-async function reloadSettings() {
-  if (settingsDirty()) {
-    setSettingsSaveState("dirty", "有未保存的更改，刷新时保留了你的编辑");
-    return;
-  }
-  await loadSettings();
-}
-
 async function reload() {
   const button = $("refresh");
   button.disabled = true;
   try {
     await loadStatus();
     if (currentTab === "logs") await loadLogs();
-    await Promise.all([reloadDecisionConfig(), reloadSettings(), reloadPlugins()]);
+    await Promise.all([reloadDecisionConfig(), settingsPage.reload(), pluginsPage.reload()]);
     renderPlugins();
     renderPluginNotice();
   } finally {
@@ -2728,10 +2665,10 @@ for (const tab of TABS) {
   $(`tab-btn-${tab}`).addEventListener("click", () => setTab(tab));
   $(`tab-btn-${tab}`).addEventListener("keydown", onTabKey);
 }
-$("settings-save").addEventListener("click", saveSettings);
-$("settings-discard").addEventListener("click", onDiscardSettings);
-$("plugins-save").addEventListener("click", savePlugins);
-$("plugins-discard").addEventListener("click", onDiscardPlugins);
+$("settings-save").addEventListener("click", settingsPage.save);
+$("settings-discard").addEventListener("click", settingsPage.discard);
+$("plugins-save").addEventListener("click", pluginsPage.save);
+$("plugins-discard").addEventListener("click", pluginsPage.discard);
 $("log-limit").addEventListener("change", loadLogs);
 $("log-search").addEventListener("input", renderLogs);
 $("log-session").addEventListener("change", (event) => {
@@ -2786,8 +2723,8 @@ document.addEventListener("keydown", (event) => {
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && currentTab !== "logs") {
     event.preventDefault();
-    if (currentTab === "settings") saveSettings();
-    else if (currentTab === "plugins") savePlugins();
+    if (currentTab === "settings") settingsPage.save();
+    else if (currentTab === "plugins") pluginsPage.save();
     else saveDecisionConfig();
   }
 });
@@ -2820,7 +2757,7 @@ for (const type of ["input", "change"]) {
 }
 
 window.addEventListener("beforeunload", (event) => {
-  if (isDirty() || settingsDirty() || pluginsDirty()) event.preventDefault();
+  if (isDirty() || settingsPage.dirty() || pluginsPage.dirty()) event.preventDefault();
 });
 
 await reload();
