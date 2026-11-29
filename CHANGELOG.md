@@ -1,5 +1,40 @@
 # 更新日志
 
+## v1.7.1
+
+本版本接续 v1.7.0 更新日志已覆盖的 `d4a498d`，记录从 `ab2a35c` 到 `ccb5edc` 的全部 5 个提交（`d4a498d..ccb5edc`），包含 1 个 v1.7.0 发布提交和 4 个修复、整理提交。
+
+- 发布 v1.7.0，更新版本号与更新日志（[`ab2a35c`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/ab2a35c053e99b229c49d1f2e2fb64a80be33375)）
+- 共用辅助函数，去掉多处重复写法（[`942c032`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/942c03290ab34cc3fb004ba578a88e5df94c3b43)）
+- 判断图可达性和设置页保存栏的规则各只保留一份（[`d31c5a0`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/d31c5a0c3c6ffb34f91a899075d1d47fc8bdadba)）
+- 修复全面审查发现的四个问题（[`f0d70d1`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/f0d70d16d2612af04b5c3afc529a1c273507220f)）
+- 删除无用代码，插件名只保留一处（[`ccb5edc`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/ccb5edcdc7f400591bbd4d1e7bcc9bedbf9968d8)）
+
+### 升级须知
+
+- 判断问题配置（`decision_questions`）的 JSON 本身写坏时，不再回退到旧的 8 题默认问题，而是和内容无效时一样不加载任何问题，本插件不发言。`/decision status` 会显示配置警告，没有加载到问题时注明不会发言。在插件详情页「判断配置」保存的配置不受影响；在 AstrBot 配置页手改过 JSON 的用户，升级后请用 `/decision status` 确认。
+
+### 修复
+
+- 重载或卸载插件时，排在正在进行的回复后面的消息不再永远等待。此前卸载会停掉发送完成钩子和超时检查，却不放行被占用的会话，这些消息既不判断也不回复，事件任务一直挂到 AstrBot 重启。现在卸载时放行所有会话，排队的消息交还官方默认流程。
+- 在「插件设置」里停用后再启用，停用期间错过的定时题不再立刻补跑。例如每天 08:00 的定时题在 07:00 停用、15:00 启用，此前会在 15:00 发出，现在等到第二天 08:00。
+- 「外部插件」页保存被拒绝时，滚动到出错的设置项并聚焦，与「插件设置」页一致。
+- 「避免两个插件重复执行」里关于定时语音的提示，不再要求候选来源在定时回合中问不到的题去触发语音题，与运行时一致：这样的题拿不到候选，本来就不会发言。
+
+### 性能
+
+- 决策日志改为约 30 秒合并写盘一次，不再约 1 秒一次。每条群消息（包括冷却中和关闭插话时的跳过记录）都会改动日志，而每次写盘都整份重写：默认 200 条约 1.5 MB，此前只要有消息就每秒重写一次。卸载时仍立即写入；进程被强行结束时最多丢失约 30 秒的日志。WebUI 读取内存中的日志，查看不受影响。
+
+### 代码整理
+
+- 场景入口事件、遍历选项动作、选项键、消息链文字和后台任务登记等小规则各只保留一个共用函数；「本轮能问到哪些题」的计算合并到 `workflow_actions`；WebUI「插件设置」和「外部插件」两页共用同一套改动跟踪、保存栏、读取和放弃逻辑。
+- 删除无人引用的 `OPTION_EFFECTS`、`DEFAULT_DECISION_QUESTIONS_JSON`、`build_state` 的 `memes` 参数和一处永远不成立的判断；插件名只在 `plugin_paths.py` 定义。
+
+### 兼容性与验证
+
+- 版本更新为 `1.7.1`，继续支持 AstrBot `>=4.29.4,<5` 与 `aiocqhttp`，无需新增 Python 第三方依赖。判断配置的存储格式和决策日志格式不变。
+- 新增回归覆盖卸载时放行排队消息、停用期间错过的定时题不补跑、JSON 写坏与内容无效时同样不加载问题。本次发布检查运行 338 项 Python 测试和 38 项前端测试，全部通过；前端语法检查和配置 JSON 校验通过。
+
 ## v1.7.0
 
 本版本接续 v1.6.2 更新日志已覆盖的 `ee746fd`，记录从 `4a3e4d2` 到 `d4a498d` 的全部 8 个已推送提交（`ee746fd..d4a498d`），包含 1 个 v1.6.2 发布提交和 7 个修复、整理提交。
