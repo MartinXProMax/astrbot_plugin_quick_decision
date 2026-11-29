@@ -681,12 +681,12 @@ export function changeStage(q, stage) {
 
 // ---------- 流程 ----------
 
-export function reachable(questions, roots) {
+export function reachable(questions, roots, { includeDisabled = false } = {}) {
   const seen = new Set();
   const stack = [...roots];
   while (stack.length) {
     const q = stack.pop();
-    if (seen.has(q) || !q.enabled) continue;
+    if (seen.has(q) || (!q.enabled && !includeDisabled)) continue;
     seen.add(q);
     for (const { child } of childLinks(questions, q)) stack.push(child);
   }

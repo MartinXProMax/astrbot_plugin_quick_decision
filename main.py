@@ -58,9 +58,11 @@ from .official_handoff import (
 from .official_segment import platform_name_from_event
 from .plugin_paths import load_plugin_data_dir
 from .reply_generator import (
+    _is_reply_component,
     active_event_runner,
     after_official_text_sent,
     apply_session_hints,
+    chain_text,
     generate_text,
     install_group_quote_guard,
     official_generation_failed,
@@ -72,6 +74,7 @@ from .reply_generator import (
 from .session_store import SessionStore
 from .tts_adapter import UniversalTTSAdapter, has_record
 from .web_api import WebApiMixin
+from .workflow_actions import iter_actions
 
 PLUGIN_NAME = "astrbot_plugin_quick_decision"
 LOG_TEXT_LIMIT = 120
@@ -100,6 +103,10 @@ def _next_timer_at(trigger, now, zone):
     if next_time.timestamp() <= now:
         next_time += timedelta(days=1)
     return next_time.timestamp()
+
+
+def _proactive_scene(is_private: bool) -> SceneType:
+    return "private_proactive" if is_private else "group_proactive"
 
 
 class QuickDecisionPlugin(Star, WebApiMixin):
@@ -243,9 +250,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             if (not profile.is_private and not runtime.display_name and callable(getattr(event, "get_group", None))
                     and time.time() - runtime.name_checked_at > 300):
                 runtime.name_checked_at = time.time()
-                task = asyncio.create_task(self._resolve_session_name(event, runtime))
-                self._post_tasks.add(task)
-                task.add_done_callback(self._post_tasks.discard)
+                self._spawn(self._post_tasks, self._resolve_session_name(event, runtime))
             return await self._judge_in_turn(event, profile, runtime, buffered.seq)
         finally:
             runtime.events.pop(buffered.seq, None)
@@ -253,6 +258,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             if runtime.handlers == 0:
                 # 本会话没有处理器还在排队：停用期间到达、或等待中被取消而没轮到判断的消息，不再并入以后的回合。
                 runtime.consumed_seq = runtime.seq
+
+    @staticmethod
+    def _spawn(tasks: set[asyncio.Task[None]], coro) -> None:
+        """在后台运行；任务记在 tasks 里，结束时移除，卸载时由 terminate 统一取消。"""
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _judge_in_turn(self, event: AstrMessageEvent, profile: SessionProfile, runtime, seq: int):
         """按到达顺序逐轮判断入站消息，同一会话同时只进行一轮被动判断。
@@ -450,7 +462,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         events = [pending[item.seq] for item in prompt_batch if item.seq in pending] if merged else []
         image_urls, audio_urls, extra = await collect_official_inputs(self.context, config, events or [event], owner=event)
         # 只有引用时官方会补上引用原文，照常回复。
-        quoted = any(type(comp).__name__ == "Reply" for comp in getattr(event.message_obj, "message", None) or [])
+        quoted = any(_is_reply_component(comp) for comp in getattr(event.message_obj, "message", None) or [])
         if not prompt and not image_urls and not audio_urls and not extra and not quoted:
             logger.warning("没有可提交给官方模型的用户内容，取消本轮生成：%s", profile.umo)
             return None, "没有可生成回复的正文或附件"
@@ -729,7 +741,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if not settings.enabled:
             return
         for runtime in self.sessions.all_sessions():
-            scene = "private_proactive" if runtime.profile.is_private else "group_proactive"
+            scene = _proactive_scene(runtime.profile.is_private)
             timers = {
                 (q.id, t.get("interval_seconds"), t.get("daily_time")): t
                 for q in settings.decision_questions
@@ -767,7 +779,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 continue
             if now - runtime.last_activity < settings.silence_seconds(profile.is_private):
                 continue
-            scene = "private_proactive" if profile.is_private else "group_proactive"
+            scene = _proactive_scene(profile.is_private)
             reason = self._proactive_skip_reason(settings, profile, False)
             if reason and not has_on_match_actions(settings.decision_questions, scene, trigger_event="silence_elapsed"):
                 # 不能开口、也没有命中即执行的动作：本段冷场到此为止，不起回合，也不写跳过日志；
@@ -786,9 +798,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         """在后台执行主动回合，避免一个会话的判断或生成拖慢其他会话。"""
         # 同步占用会话，后续检查和新消息立刻能看到本会话正忙。
         begin_proactive_round(runtime)
-        task = asyncio.create_task(self._proactive_round(runtime, timer_roots))
-        self._proactive_tasks.add(task)
-        task.add_done_callback(self._proactive_tasks.discard)
+        self._spawn(self._proactive_tasks, self._proactive_round(runtime, timer_roots))
 
     async def _proactive_round(self, runtime, timer_roots) -> None:
         try:
@@ -805,9 +815,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         scheduled = timer_roots is not None
         if not scheduled:
             self.sessions.mark_silence_evaluated(profile.umo)
-        scene: SceneType = (
-            "private_proactive" if profile.is_private else "group_proactive"
-        )
+        scene = _proactive_scene(profile.is_private)
         trigger_event = "timer_elapsed" if scheduled else "silence_elapsed"
         limit_reason = self._proactive_skip_reason(settings, profile, scheduled)
         messages = self.sessions.recent_messages(
@@ -892,7 +900,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if not settings.enabled or settings.dry_run:
             return
         if any(action.get("tool") == "voice_tone" for spec in getattr(plan, "specs", ())
-               for actions in (getattr(spec, "actions", None) or {}).values() for action in actions):
+               for action in iter_actions(getattr(spec, "actions", None))):
             # 语气要按实际正文判断，合成语音的一方会等这个信号。
             decision.tone_judged = asyncio.Event()
 
@@ -920,9 +928,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             except Exception:
                 logger.exception("无法记录本轮输出后判断：%s", decision.round_id)
 
-        task = asyncio.create_task(judge_and_log())
-        self._post_tasks.add(task)
-        task.add_done_callback(self._post_tasks.discard)
+        self._spawn(self._post_tasks, judge_and_log())
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
@@ -964,7 +970,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             decision.text_sent = None
             event.set_extra("_qd_text_receipt", False)
             event.set_extra("_qd_sent_text", "")
-            event.set_extra("_qd_undecorated_text", "".join(c.text for c in result.chain if isinstance(c, Plain)))
+            event.set_extra("_qd_undecorated_text", chain_text(result.chain))
         is_private = event.is_private_chat()
         settings = self.settings
         if not prepare_official_result_chain(
@@ -1036,11 +1042,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             text = stream_text or ""
             result = event.get_result()
             if stream_text is None and result and result.chain:
-                text = "".join(
-                    getattr(comp, "text", "")
-                    for comp in result.chain
-                    if isinstance(comp, Plain)
-                ).strip()
+                text = chain_text(result.chain).strip()
                 if not text and has_record(result.chain) and official_text_was_sent(event):
                     # 通用 TTS 把文字换成了语音（或语音失败后改发了原文），链上已经没有文字。
                     text = (event.get_extra("_qd_undecorated_text") or "").strip()

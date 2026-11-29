@@ -173,6 +173,11 @@ def _is_reply_component(comp) -> bool:
     return type(comp).__name__ == "Reply"
 
 
+def chain_text(chain) -> str:
+    """消息链里 Plain 段的文字，按原样拼接。"""
+    return "".join(getattr(c, "text", None) or "" for c in chain or () if isinstance(c, Plain))
+
+
 def strip_reply_components(chain: list | None) -> None:
     """从消息链中去掉引用段。"""
     if not chain:
@@ -220,7 +225,7 @@ def install_group_quote_guard(event, decision: DecisionResult, *, on_stream_end=
         if receipt is False:
             decision.text_sent = False
         else:
-            delivered = "".join(c.text for c in payload.chain if isinstance(c, Plain) and c.text)
+            delivered = chain_text(payload.chain)
             if voice and not delivered.strip():
                 # 通用 TTS 把整段文字换成了一条语音，记录时仍用原文。
                 delivered = event.get_extra("_qd_undecorated_text") or ""

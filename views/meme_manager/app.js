@@ -448,18 +448,6 @@ function markInvalid(error) {
 
 // ---------- 流程泳道 ----------
 
-function descendants(starts) {
-  const seen = new Set();
-  const stack = [...starts];
-  while (stack.length) {
-    const q = stack.pop();
-    if (seen.has(q)) continue;
-    seen.add(q);
-    for (const { child } of wf.childLinks(state.questions, q)) stack.push(child);
-  }
-  return seen;
-}
-
 function previewMarks() {
   const marks = new Map();
   const data = state.preview.result;
@@ -550,7 +538,8 @@ function renderFlow() {
         h("span", { class: "lane-stats" }, "没有触发来源，不会被提问")),
       h("ul", { class: "flow-tree" }, pending.map((q) => flowNode(q, null, shown, marks)))));
   }
-  const covered = descendants([...Object.keys(state.events).flatMap((event) => wf.roots(qs, event)), ...pending]);
+  const covered = wf.reachable(qs, [...Object.keys(state.events).flatMap((event) => wf.roots(qs, event)), ...pending],
+    { includeDisabled: true });
   const orphans = qs.filter((q) => !covered.has(q));
   if (orphans.length) {
     const shown = new Set();

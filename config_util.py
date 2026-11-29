@@ -665,9 +665,7 @@ def _validate_branches(questions: list[DecisionQuestion]) -> str | None:
             continue
         if not isinstance(question.branches, dict):
             return f"问题 {question.id} 的 branches 必须是选项到后继问题 ID 的对象"
-        options = (
-            {o.id for o in question.options} if question.type == "choice" else {"true", "false"}
-        )
+        options = question.option_keys()
         for option, target in question.branches.items():
             if option not in options:
                 return f"问题 {question.id} 的分支选项不存在：{option}"
@@ -740,8 +738,7 @@ def _validate_triggers(questions, action_format=False):
                 parent = by_id.get(parent_id)
                 if parent is None:
                     return f"问题 {q.id} 的上游 {parent_id} 不存在"
-                options = {o.id for o in parent.options} if parent.type == "choice" else {"true","false"}
-                if option not in options or (parent.role == "action" and option == "none"):
+                if option not in parent.option_keys() or (parent.role == "action" and option == "none"):
                     return f"问题 {q.id} 的上游选项不存在或为沉默"
                 if parent.stage != q.stage and (parent.stage == "post_reply" or early):
                     return f"问题 {q.id} 的触发条件与回复阶段冲突"

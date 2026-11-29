@@ -37,7 +37,7 @@ from .models import (
     ToolCall,
     decision_log_context,
 )
-from .workflow_actions import ACTIONS, VOICE_TOOLS, migrate_actions
+from .workflow_actions import ACTIONS, VOICE_TOOLS, default_event, iter_actions, migrate_actions
 
 Question = DecisionBooleanQuestion | DecisionChoiceQuestion
 
@@ -266,9 +266,7 @@ def has_on_match_actions(
 ) -> bool:
     """判断本轮可达的问题是否可能产生判断后立即执行的发图动作。"""
     configured, _ = migrate_actions(configured)
-    event = trigger_event or (
-        "silence_elapsed" if scene.endswith("_proactive") else "message_received"
-    )
+    event = trigger_event or default_event(scene)
     by_id = {question.id: question for question in configured}
     enabled = {
         question.id: question
@@ -310,8 +308,7 @@ def has_on_match_actions(
         and any(
             action.get("tool") == "send_meme"
             and action.get("when", "on_match") == "on_match"
-            for actions in (question.actions or {}).values()
-            for action in actions
+            for action in iter_actions(question.actions)
         )
         for question in enabled.values()
     )
@@ -364,13 +361,13 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
                  trigger_event="", timer_roots=None, catalogs=None, unavailable_tools=frozenset()):
     specs = []
     info = None
-    event = trigger_event or ("silence_elapsed" if scene.endswith("_proactive") else "message_received")
+    event = trigger_event or default_event(scene)
     candidates = {m.message_id: m for m in messages[-8:] if m.role == "user" and m.message_id}
     configured, _ = migrate_actions(configured)
     if unavailable_tools:
         # 对应插件不可用时，用到它动作的题视同停用，下游题也不再触发。
         configured = [replace(q, enabled=False) if q.enabled and any(
-            action.get("tool") in unavailable_tools for actions in (q.actions or {}).values() for action in actions
+            action.get("tool") in unavailable_tools for action in iter_actions(q.actions)
         ) else q for q in configured]
     catalogs = deepcopy(catalogs) if catalogs is not None else meme_catalogs(memes)
     available = {key: bool(items) for key, items in catalogs.items()}
@@ -860,7 +857,7 @@ async def ask_decision(
             outcomes=outcomes,
         )
     result.batches = batches
-    result.trigger_event = trigger_event or ("silence_elapsed" if scene.endswith("_proactive") else "message_received")
+    result.trigger_event = trigger_event or default_event(scene)
     result.duration_ms = int((time.monotonic() - started) * 1000)
     result.dry_run = settings.dry_run
     result.target_quote_mode = quote_mode

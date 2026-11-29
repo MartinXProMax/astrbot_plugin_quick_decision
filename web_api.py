@@ -21,7 +21,15 @@ from .config_util import PluginSettings, default_graph, load_questions
 from .decision_engine import ask_decision, evaluate_post_reply, preview_workflow
 from .external_plugins import EXTERNAL_PLUGINS
 from .models import BufferedMessage
-from .workflow_actions import ACTIONS, SOURCES, WORKFLOW_EVENTS, migrate_actions, timer_voice_ready
+from .workflow_actions import (
+    ACTIONS,
+    SCENES,
+    SOURCES,
+    WORKFLOW_EVENTS,
+    default_event,
+    migrate_actions,
+    timer_voice_ready,
+)
 
 PLUGIN_NAME = "astrbot_plugin_quick_decision"
 SCHEMA_PATH = Path(__file__).with_name("_conf_schema.json")
@@ -279,7 +287,7 @@ class WebApiMixin:
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("messages"), list):
             return error_response("这条日志未保存判断上下文，无法重放", status_code=400)
         scene = item.get("scene")
-        if scene not in ("group_passive", "group_proactive", "private_passive", "private_proactive"):
+        if scene not in SCENES:
             return error_response("日志场景无效，无法重放", status_code=400)
         mode = payload.get("decision_mode", self.settings.decision_mode)
         edited = payload.get("decision_questions")
@@ -311,7 +319,7 @@ class WebApiMixin:
                         messages=messages, at_or_quoted=bool(snapshot.get("at_or_quoted")),
                         memes=self._meme_candidates(settings), umo=str(item.get("umo") or ""),
                         last_activity=snapshot.get("last_activity"),
-                        trigger_event=item.get("trigger_event") or ("silence_elapsed" if scene.endswith("_proactive") else "message_received"),
+                        trigger_event=item.get("trigger_event") or default_event(scene),
                         timer_roots=set(snapshot["timer_roots"]) if snapshot.get("timer_roots") is not None else None,
                         evaluation_time=snapshot.get("evaluated_at"),
                         voice_available=await self._voice_for(scene, str(item.get("umo") or "")),
@@ -366,9 +374,7 @@ class WebApiMixin:
 
     async def web_decision_preview(self):
         payload = await request.json(default={})
-        if not isinstance(payload, dict) or payload.get("scene") not in (
-            "group_passive", "group_proactive", "private_passive", "private_proactive"
-        ):
+        if not isinstance(payload, dict) or payload.get("scene") not in SCENES:
             return error_response("请选择预览场景", status_code=400)
         choices = payload.get("answers", {})
         if not isinstance(choices, dict) or not all(isinstance(v, str) for v in choices.values()):

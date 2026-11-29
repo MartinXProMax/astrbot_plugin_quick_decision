@@ -143,6 +143,10 @@ class DecisionQuestion:
     aliases: dict[str, str] = field(default_factory=dict)
     scenes: list[str] = field(default_factory=list)
 
+    def option_keys(self) -> set[str]:
+        """选项的键：选择题为各选项 id，是否题为 true/false。"""
+        return {o.id for o in self.options} if self.type == "choice" else {"true", "false"}
+
     def to_dict(self) -> dict[str, Any]:
         data = {
             k: getattr(self, k)

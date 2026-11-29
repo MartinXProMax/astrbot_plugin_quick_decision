@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   candidateSourceChoices, candidateSourceIssue, candidateType, configureCandidateCatalogs, previewCandidateItems,
   actionAvailability, changeSource, changeStage, changeType, deleteOption, deleteQuestion, findSlot,
-  normalizeQuestions, pluginQuestions, possibleScenes, questionIssues, questionsForScene, questionsToAdd, replySources, roots,
+  normalizeQuestions, pluginQuestions, possibleScenes, questionIssues, questionsForScene, questionsToAdd, reachable,
+  replySources, roots,
   runChange, serializeQuestion,
   sourceChoices, templateQuestion, validate, wouldCycle,
 } from "../views/meme_manager/workflow-model.mjs";
@@ -378,4 +379,16 @@ test("按动作和候选来源找出用到外部插件的题", () => {
   ]);
   assert.deepEqual(pluginQuestions(questions, plugin).map((q) => q.id), ["use_meme", "meme_category", "meme_id"]);
   assert.deepEqual(pluginQuestions(questions, { actions: [], catalogs: [] }), []);
+});
+
+test("可达题默认停在停用题，流程图找无入口题时连停用题的下游一起算", () => {
+  const questions = normalizeQuestions([
+    base("action", { ...options("none", "reply"), triggers: [{ event: "message_received" }] }),
+    base("off", { ...yesNo, enabled: false, triggers: [{ question: "action", option: "reply" }] }),
+    base("after_off", { ...yesNo, triggers: [{ question: "off", option: "true" }] }),
+  ]);
+  const ids = (set) => [...set].map((q) => q.id).sort();
+  const entry = roots(questions, "message_received");
+  assert.deepEqual(ids(reachable(questions, entry)), ["action"]);
+  assert.deepEqual(ids(reachable(questions, entry, { includeDisabled: true })), ["action", "after_off", "off"]);
 });

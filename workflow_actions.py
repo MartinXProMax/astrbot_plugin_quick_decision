@@ -27,6 +27,16 @@ ACTIONS = {
 VOICE_TOOLS = frozenset({"voice_reply", "text_reply", "voice_tone"})
 
 
+def default_event(scene) -> str:
+    """没有指定触发事件时，场景对应的默认入口事件。"""
+    return "silence_elapsed" if scene.endswith("_proactive") else "message_received"
+
+
+def iter_actions(actions):
+    """依次给出一道题各选项上的全部动作。"""
+    return (action for slot in (actions or {}).values() for action in slot)
+
+
 def timer_voice_ready(questions) -> bool:
     """定时回合能否判断发语音还是文字。
 
@@ -48,8 +58,7 @@ def timer_voice_ready(questions) -> bool:
              for key, actions in (q.actions or {}).items() if any(a.get("tool") == "request_reply" for a in actions)]
     if not speak:
         return True
-    deciders = [q for q in enabled if any(a.get("tool") in ("voice_reply", "text_reply")
-                                          for actions in (q.actions or {}).values() for a in actions)]
+    deciders = [q for q in enabled if any(a.get("tool") in ("voice_reply", "text_reply") for a in iter_actions(q.actions))]
     return all(any(t.get("question") == qid and t.get("option") == key for q in deciders for t in q.triggers or [])
                for qid, key in speak)
 
@@ -137,7 +146,7 @@ def migrate_actions(questions):
 
 
 def validate_actions(q, by_id):
-    keys = {o.id for o in q.options} if q.type == "choice" else {"true", "false"}
+    keys = q.option_keys()
     raw = q.candidate_source
     parent_id = source_question(raw)
     if isinstance(raw, dict) and (set(raw) not in ({"catalog"}, {"question"}) or

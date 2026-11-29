@@ -9,6 +9,7 @@ from typing import Any, Iterable
 from astrbot.api import logger
 
 from .models import BufferedMessage
+from .official_segment import platform_name_from_event
 
 
 def default_official_agent_would_run(
@@ -49,14 +50,6 @@ def should_use_default_official_agent(
 _DEFAULT_AGENT_INPUTS = frozenset({"Image", "File", "Record", "Video", "Reply"})
 
 
-def _platform_name(event) -> str:
-    getter = getattr(event, "get_platform_name", None)
-    try:
-        return str(getter() or "") if callable(getter) else ""
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def has_default_agent_input(event) -> bool:
     """官方默认 Agent 跳过没有正文、也没有图片、文件、语音、视频或引用的消息，例如只 @ 了机器人。"""
     if (getattr(event, "message_str", "") or "").strip():
@@ -77,7 +70,7 @@ def provider_wake_prefix(config) -> str:
 
 def matches_provider_wake_prefix(event, prefix: str) -> bool:
     """WebChat 不要求 LLM 唤醒前缀；飞书先去掉开头空白再比较。"""
-    platform = _platform_name(event)
+    platform = platform_name_from_event(event)
     if not prefix or platform == "webchat":
         return True
     text = getattr(event, "message_str", "") or ""
