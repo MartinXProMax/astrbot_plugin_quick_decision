@@ -21,6 +21,7 @@ from .config_util import PluginSettings, default_graph, load_questions
 from .decision_engine import ask_decision, evaluate_post_reply, preview_workflow
 from .external_plugins import EXTERNAL_PLUGINS
 from .models import BufferedMessage
+from .plugin_paths import PLUGIN_NAME
 from .workflow_actions import (
     ACTIONS,
     SCENES,
@@ -31,7 +32,6 @@ from .workflow_actions import (
     timer_voice_ready,
 )
 
-PLUGIN_NAME = "astrbot_plugin_quick_decision"
 SCHEMA_PATH = Path(__file__).with_name("_conf_schema.json")
 
 # 「插件设置」页展示的配置项，分组顺序即页面顺序。标签、说明和取值范围取自 _conf_schema.json。

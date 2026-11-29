@@ -245,7 +245,6 @@ def build_state(
     is_private: bool,
     messages: list[BufferedMessage],
     at_or_quoted: bool,
-    memes: list[dict[str, str]],
     custom_context: str = "",
     clock=None,
 ) -> dict[str, Any]:
@@ -819,7 +818,6 @@ async def ask_decision(
                 is_private=is_private,
                 messages=messages,
                 at_or_quoted=at_or_quoted,
-                memes=memes,
                 custom_context=settings.decision_custom_context,
                 clock=clock,
             )

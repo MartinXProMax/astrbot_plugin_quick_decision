@@ -76,7 +76,6 @@ from .tts_adapter import UniversalTTSAdapter, has_record
 from .web_api import WebApiMixin
 from .workflow_actions import asked_before_reply, iter_actions
 
-PLUGIN_NAME = "astrbot_plugin_quick_decision"
 LOG_TEXT_LIMIT = 120
 # 同时进行的定时与冷场回合上限；超出的会话保持到期，留到下次检查。
 PROACTIVE_CONCURRENCY = 4
@@ -115,7 +114,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
-        self.data_dir = load_plugin_data_dir(PLUGIN_NAME)
+        self.data_dir = load_plugin_data_dir()
         self.meme_adapter = MemeManagerAdapter(self.context)
         self.tts_adapter = UniversalTTSAdapter(self.context)
         self.sessions = SessionStore(
@@ -339,7 +338,6 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             return
 
         # 决策进行中若仍有新消息，最多再判断两次，保证只发出一轮回复。
-        result: DecisionResult | None = None
         voice_available = await self._voice_available(scene, profile.umo)
         for _ in range(3):
             seen = runtime.seq
@@ -366,8 +364,6 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         runtime.consumed_seq = max(runtime.consumed_seq, seen)
         woken = official_would_run or any(item.is_wake for item in batch)
 
-        if result is None:
-            return
         result.dry_run = settings.dry_run
         runtime.last_decision = result
 

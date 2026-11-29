@@ -488,7 +488,6 @@ class DecisionConfigTests(unittest.TestCase):
             is_private=False,
             messages=messages,
             at_or_quoted=True,
-            memes=[],
             custom_context="   ",
         )
         self.assertNotIn("custom_context", empty)
@@ -506,7 +505,6 @@ class DecisionConfigTests(unittest.TestCase):
             is_private=False,
             messages=messages,
             at_or_quoted=False,
-            memes=[{"id": "cat", "description": "微笑的猫"}],
             custom_context=" 机器人在群里叫小狼 ",
         )
         self.assertEqual(filled["custom_context"], "机器人在群里叫小狼")

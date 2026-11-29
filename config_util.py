@@ -133,16 +133,6 @@ def legacy_questions(legacy=None) -> list[DecisionQuestion]:
 
 EVENTS = {"message_received": "收到消息", "silence_elapsed": "达到冷场条件"}
 SPEAK_OPTION = {"message_received": "reply", "silence_elapsed": "proactive"}
-OPTION_EFFECTS = {
-    "action": {"none": "结束本轮，丢弃提前取得的后续答案", "reply": "允许生成回复，继续处理命中的后续题",
-               "proactive": "允许根据近期会话生成冷场发言，继续处理命中的后续题"},
-    "target_gate": {"true": "采用目标选择题选出的具体消息", "false": "自然接话，丢弃预选目标"},
-    "target": {"latest": "沿用当前话题，不锁定具体消息",
-               "*": "将选中消息的发送人和原文交给会话模型，同时提供发送时间；引用方式由群聊设置决定"},
-    "meme": {"none": "不选择表情", "*": "选定本轮表情，已安排发送工具时在正文发送成功后尝试发送"},
-    "answer": {"*": "记录该答案并交给会话模型"},
-    "post_reply": {"*": "将答案记录到本轮回复后判断日志"},
-}
 
 
 def migrate_questions(old):
@@ -326,9 +316,6 @@ def dump_decision_questions(questions: list[DecisionQuestion]) -> str:
         ensure_ascii=False,
         indent=2,
     )
-
-
-DEFAULT_DECISION_QUESTIONS_JSON = dump_decision_questions(default_decision_questions())
 
 
 def _as_bool(value: Any, default: bool) -> bool:
