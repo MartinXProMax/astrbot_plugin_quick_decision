@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock
 
 from test_decision_engine import DecisionBooleanAnswer, choice, message
 from astrbot_plugin_quick_decision.config_util import PluginSettings, default_questions, load_questions
-from astrbot_plugin_quick_decision.workflow_actions import migrate_actions
 from astrbot_plugin_quick_decision.decision_engine import ask_decision
 from astrbot_plugin_quick_decision.reply_generator import session_hint_text
 
@@ -89,9 +88,8 @@ class WorkflowActionTests(unittest.IsolatedAsyncioTestCase):
         picker = next(q for q in legacy if q.role == "meme")
         no_picture = next(o for o in picker.options if o.id == "none")
         no_picture.tool, no_picture.session_hint = "send_meme", "只发文字"
-        loaded, error = load_questions({"version": 4, "questions": [q.to_dict() for q in legacy]}, strict=True)
-        self.assertIsNone(error)
-        upgraded, warning = migrate_actions(loaded)
+        # 读入时转换成选项动作，丢弃的发送绑定写进警告。
+        upgraded, warning = load_questions({"version": 4, "questions": [q.to_dict() for q in legacy]}, strict=True)
         self.assertIn(picker.id, warning)
         saved, error = load_questions({"version": 5, "questions": [q.to_dict() for q in upgraded]}, strict=True)
         self.assertIsNone(error)

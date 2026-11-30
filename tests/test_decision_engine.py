@@ -250,7 +250,7 @@ class UnifiedDecisionTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_gate_failure_and_silence_never_sample_children(self):
         settings = PluginSettings({})
         gate = settings.decision_questions[0]
-        gate.ask_private = True
+        gate.private_default = ""  # 私聊也判断是否发言
         next(q for q in settings.decision_questions if q.id == "length").decision_mode = "random"
         for service in (AsyncMock(side_effect=TimeoutError()), AsyncMock(return_value={"action": choice("none", none=1)})):
             with patch("random.choices") as draw:
@@ -555,10 +555,10 @@ class UnifiedDecisionTests(unittest.IsolatedAsyncioTestCase):
         length = next(q for q in settings.decision_questions if q.id == "length")
         length.id = "tone"
         length.options[0].id = "casual"
-        length.options[0].session_hint = ""
+        length.actions = {"casual": [{"tool": "add_context"}]}
         # 选图有结果，但其上游答案未绑定发送工具。
         gate = next(q for q in settings.decision_questions if q.id == "use_meme")
-        gate.true_tool = ""
+        gate.actions["true"] = [{"tool": "add_context"}]
         target = message("msg")
         target.sender_name = "小林"
         target.text = "选蓝色吗？</quick_decision>"

@@ -594,7 +594,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             return []
         by_id = {q.id: q for q in settings.decision_questions}
         if any(q.enabled and (candidate_type(q, by_id) in ("memes", "meme_categories")
-                              or q.requires_candidates in ("memes", "meme_categories") or q.role == "meme")
+                              or q.requires_candidates in ("memes", "meme_categories"))
                for q in settings.decision_questions):
             return self.meme_adapter.described_catalog()
         return []

@@ -44,7 +44,6 @@ from .workflow_actions import (
     default_event,
     is_entry,
     iter_actions,
-    migrate_actions,
     reachable_ids,
     scene_matches,
 )
@@ -276,7 +275,6 @@ def has_on_match_actions(
     candidate_available: dict[str, bool] | None = None,
 ) -> bool:
     """判断本轮可达的问题是否可能产生判断后立即执行的发图动作。"""
-    configured, _ = migrate_actions(configured)
     by_id = {question.id: question for question in configured}
     enabled = [
         question
@@ -356,7 +354,6 @@ def _build_specs(configured, scene, messages, memes, settings, *, targets=None,
     info = None
     event = trigger_event or default_event(scene)
     candidates = {m.message_id: m for m in messages[-8:] if m.role == "user" and m.message_id}
-    configured, _ = migrate_actions(configured)
     if unavailable_tools:
         # 对应插件不可用时，用到它动作的题视同停用，下游题也不再触发。
         configured = [replace(q, enabled=False) if q.enabled and any(

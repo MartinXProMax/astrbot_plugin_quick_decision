@@ -82,8 +82,7 @@ def timer_voice_ready(questions) -> bool:
     （带「正文转成语音」或「正文只发文字」动作）；否则定时消息交给通用 TTS 的触发概率。
     没有定时发言时视为已满足。
     """
-    questions, _ = migrate_actions(questions)
-    enabled = [q for q in questions if q.enabled and q.stage == "pre_reply"]
+    enabled =[q for q in questions if q.enabled and q.stage == "pre_reply"]
     reachable = reachable_ids(enabled, "timer_elapsed")
     speak = [(q.id, key) for q in enabled if q.id in reachable
              for key, actions in (q.actions or {}).items() if any(a.get("tool") == "request_reply" for a in actions)]

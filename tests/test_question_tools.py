@@ -15,6 +15,7 @@ from astrbot_plugin_quick_decision.config_util import (
     default_graph,
     default_decision_questions,
     default_questions,
+    _load_graph,
     legacy_questions,
     load_questions,
     migrate_probability,
@@ -23,6 +24,7 @@ from astrbot_plugin_quick_decision.decision_engine import ask_decision
 from engine_helpers import _parse_answers
 from astrbot_plugin_quick_decision.decision_tools import run_tools
 from astrbot_plugin_quick_decision.session_store import SessionStore
+from astrbot_plugin_quick_decision.workflow_actions import migrate_actions
 
 
 def choice(key):
@@ -154,10 +156,10 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
         self.length["branches"] = {"short": "use_meme"}
         self.trigger["branches"] = {"true": "illustration"}
         saved = {"version": 2, "questions": self.questions}
-        questions, warning = load_questions(saved, strict=True)
+        questions, warning = _load_graph(saved, strict=True)
         self.assertIsNone(warning)
         upgraded = {"version": 3, "questions": [q.to_dict() for q in questions]}
-        self.assertEqual(load_questions(upgraded, strict=True), (questions, None))
+        self.assertEqual(_load_graph(upgraded, strict=True), (questions, None))
         for branches, message in [
             ({"true": "missing"}, "不存在"),
             ({"other": "length"}, "选项不存在"),
@@ -173,7 +175,7 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
 
     def test_legacy_invalid_configs_keep_the_old_defaults(self):
         # 旧默认题读入后，「使用插件判断阈值」换算成 50% 阈值。
-        expected = [q.to_dict() for q in migrate_probability(default_questions(default_decision_questions()))]
+        expected = [q.to_dict() for q in migrate_actions(migrate_probability(default_questions(default_decision_questions())))[0]]
         for old in ("{}", {}, [{"id": "action", "type": "boolean", "instructions": "旧问题"}]):
             with self.subTest(old=old):
                 loaded, warning = load_questions(old)
@@ -186,10 +188,10 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
         saved = {"version": 2, "questions": self.questions}
         self.gate["branches"] = {"reply": "length"}
         self.length["stage"] = "post_reply"
-        questions, warning = load_questions(saved, strict=True)
+        questions, warning = _load_graph(saved, strict=True)
         self.assertIsNone(warning)
         upgraded = {"version": 3, "questions": [q.to_dict() for q in questions]}
-        self.assertEqual(load_questions(upgraded, strict=True), (questions, None))
+        self.assertEqual(_load_graph(upgraded, strict=True), (questions, None))
         self.length["branches"] = {"short": "illustration"}
         self.assertIn("不能指向输出前", load_questions(saved, strict=True)[1])
         self.gate["stage"] = "post_reply"
@@ -200,7 +202,7 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
     def test_legacy_extra_fields_do_not_grant_new_roles_or_tools(self):
         old = dict(self.gate, id="tone")
         old["options"][1]["tool"] = "send_meme"
-        questions, warning = load_questions([old])
+        questions, warning = _load_graph([old])
         self.assertIsNone(warning)
         self.assertEqual([q.id for q in questions if q.role == "action"], ["action", "idle_action"])
         tone = next(q for q in questions if q.id == "tone")
@@ -228,7 +230,7 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
                       {"question": "length", "option": "short"}]
         target["triggers"] = conditions
         for version in (3, 4):
-            questions, warning = load_questions({"version": version, "questions": base}, strict=True)
+            questions, warning = _load_graph({"version": version, "questions": base}, strict=True)
             self.assertIsNone(warning)
             gates = [q for q in questions if q.role == "target_gate"]
             if version == 4:
@@ -238,21 +240,21 @@ class QuestionToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(next(q for q in questions if q.role == "target").triggers,
                                  [{"question": gates[0].id, "option": "true", "ask_with_parent": True}])
                 saved = {"version": 4, "questions": [q.to_dict() for q in questions]}
-                self.assertEqual(load_questions(saved, strict=True), (questions, None))
+                self.assertEqual(_load_graph(saved, strict=True), (questions, None))
         target["enabled"] = False
-        self.assertFalse(any(q.role == "target_gate" for q in load_questions({"version": 3, "questions": base})[0]))
+        self.assertFalse(any(q.role == "target_gate" for q in _load_graph({"version": 3, "questions": base})[0]))
 
     def test_migrate_renamed_gate_collision_and_conflicting_silence_edge(self):
         self.gate["branches"] = {"none": "length", "proactive": "illustration"}
         self.gate["proactive_instructions"] = "冷场问这个"
         self.questions.append({"id": "idle_speak", "type": "boolean", "instructions": "另一个问题"})
-        migrated, warning = load_questions({"version": 2, "questions": self.questions})
+        migrated, warning = _load_graph({"version": 2, "questions": self.questions})
         q = {item.id: item for item in migrated}
         self.assertIn("沉默", warning)
         self.assertEqual(q["length"].triggers, [])
         self.assertEqual(q["idle_speak_2"].instructions, "冷场问这个")
         self.assertEqual(q["illustration"].triggers, [{"question":"idle_speak_2", "option":"proactive"}])
-        self.assertEqual(load_questions({"version": 3, "questions":[item.to_dict() for item in migrated]})[1], None)
+        self.assertEqual(_load_graph({"version": 3, "questions":[item.to_dict() for item in migrated]})[1], None)
 
     async def test_tool_receipt_updates_only_its_original_round(self):
         with tempfile.TemporaryDirectory() as tmp:

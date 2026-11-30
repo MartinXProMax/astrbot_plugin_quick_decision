@@ -137,6 +137,7 @@ class Reply:
         self.sender_id = sender_id
 
 from astrbot.core.agent.message import TextPart
+from astrbot_plugin_quick_decision.config_util import WORKFLOW_VERSION
 from astrbot_plugin_quick_decision.models import (
     BufferedMessage,
     DecisionResult,
@@ -2114,9 +2115,9 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         self.main_mod.ask_decision = ask_decision
         questions = [q.to_dict() for q in self.plugin.settings.decision_questions]
-        action = next(q for q in questions if q["role"] == "action")
-        action["ask_private"] = True
-        self.plugin.config["decision_questions"] = {"version": 3, "questions": questions}
+        action = next(q for q in questions if q["id"] == "action")
+        action.pop("private_default")  # 私聊也判断是否发言
+        self.plugin.config["decision_questions"] = {"version": WORKFLOW_VERSION, "questions": questions}
         self.plugin.context.decision = SimpleNamespace(ask=AsyncMock(side_effect=[
             {"action": DecisionChoiceAnswer(choice="none", probability=1,
                                           probabilities={"none": 1}, confidence=1)},
@@ -2389,10 +2390,10 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.context.get_config = lambda umo: {"timezone": "UTC"}
         questions = [q.to_dict() for q in self.plugin.settings.decision_questions]
         gate = next(q for q in questions if q["id"] == "idle_action")
-        gate["instructions"] = "是否应该开口？"
+        gate["instructions"] = "是否应该开口？\n当前时间：{当前时间}\n冷场时长：{冷场时长}"
         length = next(q for q in questions if q["id"] == "length")
         length["instructions"] = "现在是 {当前时间}，已沉默 {冷场时长}。"
-        self.plugin.config["decision_questions"] = {"version": 3, "questions": questions}
+        self.plugin.config["decision_questions"] = {"version": WORKFLOW_VERSION, "questions": questions}
         service = AsyncMock(return_value={
             gate["id"]: DecisionChoiceAnswer(choice="none", probability=1,
                                              probabilities={"none": 1}, confidence=1),
@@ -2462,8 +2463,8 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.main_mod.ask_decision = self._orig_ask
         gate = next(q.to_dict() for q in self.plugin.settings.decision_questions if q.id == "idle_action")
         post = {"id": "check", "type": "boolean", "stage": "post_reply", "instructions": "在问候吗？"}
-        post["triggers"] = [{"event": "silence_elapsed"}]
-        self.plugin.config["decision_questions"] = {"version": 3, "questions": [gate, post]}
+        post.update(triggers=[{"question": "idle_action", "option": "proactive"}], actions={})
+        self.plugin.config["decision_questions"] = {"version": WORKFLOW_VERSION, "questions": [gate, post]}
         judging = asyncio.Event()
 
         async def judge(questions, *, state):

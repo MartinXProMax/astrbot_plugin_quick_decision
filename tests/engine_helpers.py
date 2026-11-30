@@ -9,6 +9,7 @@ from __future__ import annotations
 from astrbot_plugin_quick_decision import decision_engine as engine
 from astrbot_plugin_quick_decision.config_util import PluginSettings, default_questions
 from astrbot_plugin_quick_decision.decision_tools import meme_chain
+from astrbot_plugin_quick_decision.workflow_actions import migrate_actions
 
 
 async def evaluate_specs(decision, specs, *, state, provider_id=""):
@@ -25,9 +26,12 @@ async def evaluate_specs(decision, specs, *, state, provider_id=""):
 
 
 def _build_questions(scene, messages, memes, configured=None):
-    """本轮会提出的问题（含按上级候选展开的下级题），按问题 ID 索引。"""
+    """本轮会提出的问题（含按上级候选展开的下级题），按问题 ID 索引。
+
+    configured 可以是旧格式的问题列表，像读入配置时一样先转换成选项动作。
+    """
     specs = engine._build_specs(
-        default_questions() if configured is None else configured,
+        migrate_actions(default_questions() if configured is None else configured)[0],
         scene,
         messages,
         memes,

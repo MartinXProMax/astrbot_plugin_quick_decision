@@ -7,7 +7,7 @@
 新增适配器时：
 1. 在 _conf_schema.json 的 external_plugins 下加 <id> 分组，至少包含 enabled 开关；
 2. 候选来源加到 candidate_sources.CATALOGS，动作加到 workflow_actions.ACTIONS；
-3. 默认问题加到 config_util.default_questions() 的默认问题集，再在这里登记它们的 ID；
+3. 默认问题加到 _conf_schema.json 里 decision_questions 的默认值，再在这里登记它们的 ID；
 4. 插件主类上挂一个带 status() 的适配器实例，把属性名填到 adapter_attr。
 """
 

@@ -10,14 +10,13 @@ import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import fields
-from pathlib import Path
 
 from astrbot.api import logger
 from astrbot.api.provider import DecisionBooleanAnswer, DecisionBooleanQuestion, DecisionProvider, ProviderType
 from astrbot.api.web import error_response, json_response, request
 
 from .candidate_sources import CATALOGS, example_catalogs
-from .config_util import WORKFLOW_VERSION, PluginSettings, default_graph, load_questions
+from .config_util import WORKFLOW_VERSION, PluginSettings, conf_schema, default_graph, load_questions
 from .decision_engine import ask_decision, evaluate_post_reply, preview_workflow
 from .external_plugins import EXTERNAL_PLUGINS
 from .models import BufferedMessage
@@ -28,11 +27,8 @@ from .workflow_actions import (
     SOURCES,
     WORKFLOW_EVENTS,
     default_event,
-    migrate_actions,
     timer_voice_ready,
 )
-
-SCHEMA_PATH = Path(__file__).with_name("_conf_schema.json")
 
 # 「插件设置」页展示的配置项，分组顺序即页面顺序。标签、说明和取值范围取自 _conf_schema.json。
 # decision_mode、decision_custom_context、decision_questions 在「判断配置」页编辑；vision_provider_id 已停用；
@@ -69,13 +65,8 @@ SETTING_UNITS = {
 SETTING_TEXT_LIMIT = 200
 
 
-@functools.cache
-def _schema() -> dict:
-    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-
-
 def _schema_item(key: str) -> dict:
-    node = _schema()
+    node = conf_schema()
     *parents, name = key.split(".")
     for parent in parents:
         node = node[parent]["items"]
@@ -105,7 +96,7 @@ def setting_sections() -> tuple[dict, ...]:
     for section_id, title, hint, keys in SETTING_SECTIONS:
         items = [_setting_field(key, _schema_item(key)) for key in keys]
         if hint is None:
-            hint = _schema()[section_id].get("hint", "")
+            hint = conf_schema()[section_id].get("hint", "")
         sections.append({"id": section_id, "title": title, "hint": hint, "fields": items})
     return tuple(sections)
 
@@ -117,7 +108,7 @@ def setting_fields() -> dict[str, dict]:
 @functools.cache
 def plugin_fields(plugin_id: str) -> tuple[dict, ...]:
     """外部插件适配器的设置项，来自 _conf_schema.json 的 external_plugins.<id>。"""
-    items = _schema()["external_plugins"]["items"].get(plugin_id, {}).get("items", {})
+    items = conf_schema()["external_plugins"]["items"].get(plugin_id, {}).get("items", {})
     return tuple(
         _setting_field(key, item, path=f"external_plugins.{plugin_id}.{key}") for key, item in items.items()
     )
@@ -351,12 +342,9 @@ class WebApiMixin:
             "message_count": len(messages),
         })
 
-    def _decision_config_payload(self, warning: str | None = None) -> dict:
-        """判断配置页读写的数据，固定为编辑器版本 8；旧格式的已存配置在这里转换为选项动作。"""
+    def _decision_config_payload(self) -> dict:
+        """判断配置页读写的数据；旧格式的已存配置在读入时已转换为选项动作。"""
         settings = self.settings
-        questions, migration_warning = migrate_actions(settings.decision_questions)
-        if warning is None:
-            warning = settings.decision_questions_warning
         return {
             "decision_mode": settings.decision_mode,
             "decision_custom_context": settings.decision_custom_context,
@@ -368,9 +356,9 @@ class WebApiMixin:
             "candidate_sources": SOURCES,
             "candidate_catalogs": CATALOGS,
             "candidate_examples": example_catalogs(),
-            "decision_questions": [q.to_dict() for q in questions],
+            "decision_questions": [q.to_dict() for q in settings.decision_questions],
             "default_questions": v8_default_questions(),
-            "warning": "；".join(w for w in (warning, migration_warning) if w) or None,
+            "warning": settings.decision_questions_warning,
         }
 
     async def web_decision_preview(self):
@@ -444,7 +432,7 @@ class WebApiMixin:
                 logger.exception("判断配置保存失败")
                 return error_response("保存配置失败，请重试", status_code=500)
         logger.info("已更新判断配置")
-        return json_response(self._decision_config_payload(warning=None))
+        return json_response(self._decision_config_payload())
 
     # ---------- 插件设置 ----------
 

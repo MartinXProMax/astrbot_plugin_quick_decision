@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
 from collections.abc import Mapping
 from copy import deepcopy
 from graphlib import CycleError, TopologicalSorter
+from pathlib import Path
 from typing import Any
 
 from .candidate_sources import migrate_candidate_sources, source_question
@@ -255,65 +257,21 @@ def default_questions(legacy=None):
     return migrate_target_gate(questions)[0]
 
 
-USE_VOICE_PROMPT = (
-    "这轮回复适合用语音发出吗？简短、口语化、带情绪的回复适合语音；"
-    "需要代码、链接、列表、数字细节或较长说明时选否。"
-)
-VOICE_STYLE_HINT = "本轮正文会转成语音发送：请写口语化、适合朗读的句子，不要使用列表、表格、代码、链接或颜文字。"
-VOICE_TONE_PROMPT = "这条回复转成语音时，结合回复内容和当前气氛，用什么语气朗读最贴合？拿不准时选 plain。"
-# (选项, 判断标准, 交给通用 TTS 的语气词)；plain 沿用语音引擎自带的语气。
-VOICE_TONES = (
-    ("plain", "平静自然，沿用语音引擎默认的语气", ""),
-    ("happy", "开心、轻快，适合玩笑、夸奖和好消息", "开心"),
-    ("gentle", "温柔、安抚，适合关心、安慰和道晚安", "温柔"),
-    ("playful", "俏皮、撒娇，适合调侃和亲近的闲聊", "俏皮"),
-    ("sad", "低落、委屈，适合遗憾或难过的话题", "难过"),
-    ("angry", "生气、不满，适合抱怨或被冒犯的时候", "生气"),
-)
+SCHEMA_PATH = Path(__file__).with_name("_conf_schema.json")
 
 
-def voice_questions() -> list[DecisionQuestion]:
-    """是否用语音及朗读语气。由判断决定是否转语音，不看通用 TTS 的触发概率。
-
-    是否用语音在正文生成前判断，以便提示会话模型写适合朗读的句子；语气在正文生成后按实际回复判断，
-    合成语音前会等它出结果。语音不可用（未装通用 TTS、适配停用或暂停）时，用到语音动作的题跳过。
-    """
-    tones = {key: [{"tool": "voice_tone", "text": tone}] for key, _, tone in VOICE_TONES if tone}
-    return [
-        DecisionQuestion(
-            "use_voice",
-            "boolean",
-            USE_VOICE_PROMPT,
-            use_threshold=True,
-            triggers=[
-                {"question": "action", "option": "reply", "ask_with_parent": True},
-                {"question": "idle_action", "option": "proactive", "ask_with_parent": True},
-            ],
-            actions={
-                "true": [{"tool": "voice_reply"}, {"tool": "add_context", "text": VOICE_STYLE_HINT}],
-                "false": [{"tool": "text_reply"}],
-            },
-        ),
-        DecisionQuestion(
-            "voice_tone",
-            "choice",
-            VOICE_TONE_PROMPT,
-            options=[DecisionQuestionOption(key, criteria) for key, criteria, _ in VOICE_TONES],
-            triggers=[{"question": "use_voice", "option": "true"}],
-            stage="post_reply",
-            actions=tones,
-            default_option="plain",
-        ),
-    ]
+@functools.cache
+def conf_schema() -> dict:
+    """插件配置结构 _conf_schema.json；只读，调用方不要改动返回的字典。"""
+    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
 def default_graph() -> list[DecisionQuestion]:
-    """「恢复默认问题」、全新安装和外部插件自带问题使用的判断图（选项动作格式，版本 7）。
+    """「恢复默认问题」、全新安装和外部插件自带问题使用的判断图，即 _conf_schema.json 里 decision_questions 的默认值。
 
-    发言、是否针对单条消息、是否配图、选表情和是否用语音设 50% 阈值，与旧版默认的全局阈值 0.5 一致；其余题取最高，不抽签。
+    改默认问题只改那一处；每次调用都重新解析，返回的问题可以随意改动。
     """
-    questions, _ = migrate_actions(default_questions())
-    return migrate_probability([*questions, *voice_questions()])
+    return load_questions(conf_schema()["decision_questions"]["default"], strict=True)[0]
 
 
 def dump_decision_questions(questions: list[DecisionQuestion]) -> str:
@@ -794,10 +752,13 @@ def load_questions(value, *, strict=False, legacy_threshold=0.5, legacy_temperat
     """加载判断图，在读入旧版本时迁移目标分支。
 
     版本 7 以前的配置还按全局阈值和温度判断，读入后用 legacy_threshold、legacy_temperature 换算到每道题。
+    版本 5 以前的配置没有选项动作，读入时一并转换，返回的判断图总是选项动作格式；转换中丢弃的绑定并入警告。
     """
     questions, warning = _load_graph(value, strict=strict)
     if _graph_version(value) != WORKFLOW_VERSION:
         questions = migrate_probability(questions, legacy_threshold, legacy_temperature)
+        questions, action_warning = migrate_actions(questions)
+        warning = "；".join(w for w in (warning, action_warning) if w) or None
     return questions, warning
 
 

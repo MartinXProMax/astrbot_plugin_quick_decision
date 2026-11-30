@@ -19,6 +19,7 @@ from test_official_inbound_handoff import _make_plugin
 # isort: split
 # 先安装 AstrBot 测试桩，再加载插件。
 from astrbot_plugin_quick_decision import web_api
+from astrbot_plugin_quick_decision.config_util import PluginSettings
 
 SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
 # 在「判断配置」页编辑或已停用的配置项，不出现在「插件设置」页。
@@ -64,6 +65,14 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(plugin_keys)
         self.assertEqual(shown, set(schema_keys()) - ELSEWHERE - plugin_keys)
         self.assertFalse(shown & ELSEWHERE)
+
+    def test_schema_defaults_match_what_the_plugin_uses_when_a_key_is_missing(self):
+        # 默认值在 _conf_schema.json 和 PluginSettings 各写了一份，改了一边这里会提醒另一边。
+        settings = PluginSettings({})
+        for key, field in web_api.setting_fields().items():
+            with self.subTest(key=key):
+                self.assertEqual(getattr(settings, web_api.SETTING_ATTRS.get(key, key)), field["default"])
+        self.assertEqual(settings.decision_mode, SCHEMA["decision_mode"]["default"])
 
     async def test_get_returns_schema_fields_and_effective_values(self):
         data = await self.call()

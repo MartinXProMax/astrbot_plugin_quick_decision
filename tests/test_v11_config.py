@@ -129,7 +129,7 @@ from astrbot_plugin_quick_decision.config_util import (
     DEFAULT_SHORT_CRITERIA,
     DEFAULT_SHORT_SESSION_HINT,
     PluginSettings,
-    default_decision_questions, default_graph, default_questions, load_questions,
+    _load_graph, default_decision_questions, default_graph, default_questions, load_questions,
     dump_decision_questions,
     parse_decision_questions,
 )
@@ -173,8 +173,6 @@ class DecisionConfigTests(unittest.TestCase):
         self.assertTrue(schema["decision_questions"]["editor_mode"])
         parsed_schema, warning = load_questions(schema["decision_questions"]["default"], strict=True)
         self.assertIsNone(warning)
-        # 安装默认值与「恢复默认问题」相同，都是选项动作格式，含是否用语音和朗读语气。
-        self.assertEqual([q.to_dict() for q in parsed_schema], [q.to_dict() for q in default_graph()])
         self.assertEqual([q.id for q in parsed_schema][-2:], ["use_voice", "voice_tone"])
         question = next(q for q in parsed_schema if q.id == "length")
         self.assertEqual(question.id, "length")
@@ -243,9 +241,9 @@ class DecisionConfigTests(unittest.TestCase):
         questions, warning = parse_decision_questions(payload)
         self.assertIn("保留 ID", warning)
         self.assertEqual([q.id for q in questions], ["tone"])
-        effective, warning = load_questions(payload)
+        effective, warning = _load_graph(payload)
         self.assertEqual(next(q for q in effective if q.id == "action").role, "action")
-        effective, warning = load_questions({"version": 2, "questions": payload}, strict=True)
+        effective, warning = _load_graph({"version": 2, "questions": payload}, strict=True)
         self.assertIsNone(warning)
         self.assertEqual(next(q for q in effective if q.id == "action").role, "answer")
 
@@ -291,7 +289,7 @@ class DecisionConfigTests(unittest.TestCase):
             "decision_mode": "random",
             "options": [{"id": "soft", "criteria": "柔和"}, {"id": "direct", "criteria": "直接"}],
         }]
-        questions, error = load_questions({"version": 2, "questions": payload}, strict=True)
+        questions, error = _load_graph({"version": 2, "questions": payload}, strict=True)
         self.assertIsNone(error)
         self.assertEqual(questions[0].decision_mode, "random")
         self.assertEqual(questions[0].to_dict()["decision_mode"], "random")
