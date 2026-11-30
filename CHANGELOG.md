@@ -1,6 +1,13 @@
 # 更新日志
 
-## 未发布
+## v1.8.0
+
+本版本接续 v1.7.1 更新日志已覆盖的 `ccb5edc`，记录从 `6b0c55a` 到 `00b1d18` 的全部 4 个提交（`ccb5edc..00b1d18`），包含 1 个 v1.7.1 发布提交、1 个改进提交和 2 个整理提交。
+
+- 发布 v1.7.1，更新版本号与更新日志（[`6b0c55a`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/6b0c55a0493b2aa527fe612a8fc644ce7afbc850)）
+- 阈值和抽签改为按题设置（[`8ebfcd5`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/8ebfcd564dcfbd831f76e6ff8ef7e90377d984d3)）
+- 旧判断配置在读入时一次转换，默认问题只保留一份（[`27fd62e`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/27fd62ef6b832b8b55d0ce653a0b174cd3285c8f)）
+- 测试用插件真正的构造函数生成插件对象，共用一份 AstrBot 假类（[`00b1d18`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/00b1d182c9ac0b269aa8ebd23f6eb566e40e7226)）
 
 ### 升级须知
 
@@ -26,6 +33,11 @@
 - 全新安装、「恢复默认问题」和外部插件自带的默认问题只保留 `_conf_schema.json` 里的一份，不再由最早的旧格式经过多次迁移生成。
 - 新增测试，核对 `_conf_schema.json` 与插件内置的设置默认值一致。
 - 测试改用插件真正的构造函数生成插件对象，AstrBot 消息段和消息链的假类只保留一份；插件代码里只为手工拼出的测试对象准备的兜底判断随之删除。
+
+### 兼容性与验证
+
+- 版本更新为 `1.8.0`，继续支持 AstrBot `>=4.29.4,<5` 与 `aiocqhttp`，无需新增 Python 第三方依赖。判断配置的存储格式升到版本 7，读入旧版本时自动换算，在判断配置页保存一次即写为新格式；决策日志新增阈值和抽签字段，旧日志照常显示。
+- 本次发布检查运行 349 项 Python 测试和 41 项前端测试，全部通过；前端语法检查和配置 JSON 校验通过。
 
 ## v1.7.1
 
