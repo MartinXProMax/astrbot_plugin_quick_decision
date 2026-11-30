@@ -21,40 +21,9 @@ from test_v11_config import _install_astrbot_stubs
 _install_astrbot_stubs()
 
 
-class MessageChain:
-    def __init__(self) -> None:
-        self.chain: list[object] = []
-
-    def message(self, message: str):
-        self.chain.append(type("Plain", (), {"text": message})())
-        return self
-
-
-class Image:
-    def __init__(self, path: str = "") -> None:
-        self.file = path
-
-    @classmethod
-    def fromFileSystem(cls, path: str) -> Image:
-        return cls(path)
-
-
-class Reply:
-    def __init__(self, id: str = "") -> None:
-        self.id = id
-
-
-sys.modules["astrbot.api.event"].MessageChain = MessageChain
-sys.modules["astrbot.api.message_components"].Image = Image
-sys.modules["astrbot.api.message_components"].Reply = Reply
-
-import importlib
-import astrbot_plugin_quick_decision.reply_generator as reply_generator
+from astrbot.api.event import MessageChain
+from astrbot.api.message_components import Image, Reply
 import astrbot_plugin_quick_decision.official_segment as official_segment
-
-importlib.reload(official_segment)
-importlib.reload(reply_generator)
-
 from astrbot_plugin_quick_decision.models import DecisionResult
 from astrbot_plugin_quick_decision.official_segment import OfficialSegmenter
 from astrbot_plugin_quick_decision.reply_generator import (

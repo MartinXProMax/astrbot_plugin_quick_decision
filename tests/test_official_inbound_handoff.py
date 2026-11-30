@@ -914,12 +914,12 @@ def _make_plugin(tmp: str, *, config=None, conv_mgr=None):
     if not hasattr(main_mod, "QuickDecisionPlugin"):
         main_mod = importlib.reload(main_mod)
 
-    plugin = object.__new__(main_mod.QuickDecisionPlugin)
-    plugin.context = SimpleNamespace(
+    # 没有 get_registered_star：视同未安装通用 TTS。
+    context = SimpleNamespace(
         conversation_manager=conv_mgr or FakeConvMgr(),
         register_web_api=lambda *a, **k: None,
     )
-    plugin.config = {
+    config = {
         "enabled": True,
         "dry_run": False,
         "debounce_seconds": 0,
@@ -930,7 +930,9 @@ def _make_plugin(tmp: str, *, config=None, conv_mgr=None):
         },
         **(config or {}),
     }
-    plugin.sessions = SessionStore(Path(tmp), log_limit=20)
+    # 走真正的构造函数，插件新加的属性这里自动就有；只把数据目录换成临时目录。
+    with patch.object(main_mod, "load_plugin_data_dir", lambda: Path(tmp)):
+        plugin = main_mod.QuickDecisionPlugin(context, config)
     plugin.meme_adapter = SimpleNamespace(
         described_catalog=lambda: [],
         resolve_image=lambda meme_id: None,
@@ -938,14 +940,6 @@ def _make_plugin(tmp: str, *, config=None, conv_mgr=None):
             available=False, message="stub", plugin_version="", registered_apis=[], pack_count=0, candidate_count=0
         ),
     )
-    # 没有 get_registered_star：视同未安装通用 TTS。
-    plugin.tts_adapter = main_mod.UniversalTTSAdapter(plugin.context)
-    plugin._silence_task = None
-    plugin._post_tasks = set()
-    plugin._proactive_tasks = set()
-    plugin._closed = False
-    plugin._generate_calls: list = []
-    plugin._send_calls: list = []
     return plugin, main_mod
 
 

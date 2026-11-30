@@ -314,7 +314,7 @@ class WebApiMixin:
                         trigger_event=item.get("trigger_event") or default_event(scene),
                         timer_roots=set(snapshot["timer_roots"]) if snapshot.get("timer_roots") is not None else None,
                         evaluation_time=snapshot.get("evaluated_at"),
-                        voice_available=await self._voice_for(scene, str(item.get("umo") or "")),
+                        voice_available=await self._voice_available(scene, str(item.get("umo") or "")),
                     )
                     post = None
                     if result.post_plan and item.get("reply_text"):
@@ -382,7 +382,7 @@ class WebApiMixin:
             {"version": WORKFLOW_VERSION, "questions": payload.get("decision_questions")}, strict=True)
         if error:
             return error_response(error, status_code=400)
-        voice = await self._voice_for(payload["scene"])
+        voice = await self._voice_available(payload["scene"])
         return json_response(preview_workflow(settings, payload["scene"], choices, trigger_event=trigger_event,
                                               voice_available=voice))
 
@@ -437,8 +437,7 @@ class WebApiMixin:
     # ---------- 插件设置 ----------
 
     def _writable_config(self):
-        config = getattr(self, "config", None)
-        return config if config is not None and hasattr(config, "save_config") else None
+        return self.config if hasattr(self.config, "save_config") else None
 
     def _config_lock(self) -> asyncio.Lock:
         # 判断配置和插件设置写同一份配置文件，共用一把锁，避免交错保存互相覆盖。
@@ -512,17 +511,16 @@ class WebApiMixin:
             except Exception:
                 logger.exception("插件设置保存失败")
                 return error_response("保存设置失败，请重试", status_code=500)
-        sessions = getattr(self, "sessions", None)
-        if "decision_log_limit" in values and sessions is not None:
+        if "decision_log_limit" in values:
             # 日志存储在启动时读取保留条数，这里同步，免去重载插件。
-            sessions.log_limit = values["decision_log_limit"]
+            self.sessions.log_limit = values["decision_log_limit"]
         logger.info("已更新插件设置：%s", "、".join(values))
         return json_response(self._settings_payload())
 
     # ---------- 外部插件 ----------
 
     def _stored_plugin_options(self) -> dict:
-        stored = (getattr(self, "config", None) or {}).get("external_plugins")
+        stored = self.config.get("external_plugins")
         return stored if isinstance(stored, Mapping) else {}
 
     def _plugin_values(self, plugin_id: str) -> dict:
@@ -538,11 +536,6 @@ class WebApiMixin:
             value, error = validate_setting(field, stored.get(field["key"], field["default"]))
             values[field["key"]] = field["default"] if error else value
         return values
-
-    async def _voice_for(self, scene: str, umo: str = "") -> bool:
-        """与实际运行一致的「能否转语音」；预览和重放用它决定是否跳过语音题。"""
-        checker = getattr(self, "_voice_available", None)
-        return bool(await checker(scene, umo)) if callable(checker) else False
 
     def _plugin_status(self, plugin) -> dict:
         adapter = getattr(self, plugin.adapter_attr, None)

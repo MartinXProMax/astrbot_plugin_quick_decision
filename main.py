@@ -179,10 +179,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
 
     def _tts(self) -> UniversalTTSAdapter | None:
         """在「外部插件」中启用了通用 TTS 适配时返回适配器。"""
-        adapter = getattr(self, "tts_adapter", None)
-        if adapter is None or not self.settings.plugin_enabled("universal_tts"):
-            return None
-        return adapter
+        return self.tts_adapter if self.settings.plugin_enabled("universal_tts") else None
 
     async def _await_voice_tone(self, decision: DecisionResult) -> None:
         """语气在正文生成后判断时，等判断结束再合成；超时用引擎默认语气。"""
@@ -1005,8 +1002,8 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if decision is None or event.get_extra("_qd_streaming"):
             return
         result = event.get_result()
-        adapter = getattr(self, "tts_adapter", None)
-        if result is None or result is not event.get_extra("_qd_llm_result") or adapter is None:
+        adapter = self.tts_adapter
+        if result is None or result is not event.get_extra("_qd_llm_result"):
             return
         # 没装通用 TTS 时不动结果类型：别的插件改标普通消息另有用意。
         if adapter.plugin() is None:
@@ -1094,12 +1091,9 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             )
 
     def _voice_status_line(self, settings) -> str:
-        adapter = getattr(self, "tts_adapter", None)
         if not settings.plugin_enabled("universal_tts"):
             return "已在快速决策中停用通用 TTS 适配，主动发言只发文字"
-        if adapter is None:
-            return "未对接，按文字发送"
-        status = adapter.status()
+        status = self.tts_adapter.status()
         if not status.available:
             return status.message or "未对接，按文字发送"
         line = f"通用 TTS {status.plugin_version or ''}，引擎 {status.engine}"

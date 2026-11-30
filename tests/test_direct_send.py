@@ -18,28 +18,6 @@ from test_v11_config import _install_astrbot_stubs
 _install_astrbot_stubs()
 
 
-class MessageChain:
-    def __init__(self) -> None:
-        self.chain: list[object] = []
-
-    def message(self, message: str):
-        plain = type("Plain", (), {"text": message})()
-        self.chain.append(plain)
-        return self
-
-
-class Reply:
-    def __init__(self, id: str = "") -> None:
-        self.id = id
-
-
-sys.modules["astrbot.api.event"].MessageChain = MessageChain
-sys.modules["astrbot.api.message_components"].Reply = Reply
-
-import importlib
-import astrbot_plugin_quick_decision.reply_generator as reply_generator
-importlib.reload(reply_generator)
-from astrbot.api.message_components import Reply as ReplyComponent
 from astrbot_plugin_quick_decision.config_util import PluginSettings
 from astrbot_plugin_quick_decision.models import DecisionResult
 from astrbot_plugin_quick_decision.reply_generator import build_send_chain

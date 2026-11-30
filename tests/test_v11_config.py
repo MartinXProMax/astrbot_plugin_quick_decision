@@ -103,19 +103,37 @@ def _install_astrbot_stubs() -> None:
             return self
 
     sys.modules["astrbot.core.agent.message"].TextPart = TextPart
-    sys.modules["astrbot.api.event"].MessageChain = type("MessageChain", (), {})
+
+    # 消息段与消息链的假类只在这里定义一份：插件模块导入时就绑定这些类，各测试文件不要再替换。
     @dataclass
     class Plain:
         text: str
 
     @dataclass
     class Reply:
-        id: str
+        id: str = ""
 
+    class Image:
+        def __init__(self, path: str = "") -> None:
+            self.file = path
+
+        @classmethod
+        def fromFileSystem(cls, path: str) -> Image:
+            return cls(path)
+
+    class MessageChain:
+        def __init__(self) -> None:
+            self.chain: list[object] = []
+
+        def message(self, message: str) -> MessageChain:
+            self.chain.append(Plain(message))
+            return self
+
+    sys.modules["astrbot.api.event"].MessageChain = MessageChain
     components = sys.modules["astrbot.api.message_components"]
     components.Plain = Plain
     components.Reply = Reply
-    components.Image = type("Image", (), {})
+    components.Image = Image
 
 
 _install_astrbot_stubs()

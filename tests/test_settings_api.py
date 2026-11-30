@@ -148,6 +148,7 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_save_restores_previous_values(self):
         group = self.plugin.config["group"]
         snapshot = dict(group)
+        log_limit = self.plugin.sessions.log_limit
         self.plugin.config.save_config_async = AsyncMock(side_effect=OSError("disk full"))
         status, _ = await self.call("POST", {"changes": {"enabled": False, "group.enable_interrupt": False,
                                                          "decision_log_limit": 300}})
@@ -156,7 +157,7 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.plugin.config["group"], group)
         self.assertEqual(group, snapshot)
         self.assertNotIn("decision_log_limit", self.plugin.config)
-        self.assertEqual(self.plugin.sessions.log_limit, 20)
+        self.assertEqual(self.plugin.sessions.log_limit, log_limit)
 
     async def test_environment_without_writable_config_reports_error(self):
         self.plugin.config = dict(self.plugin.config)

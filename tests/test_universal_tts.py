@@ -22,7 +22,7 @@ from test_official_inbound_handoff import FakeEvent, _make_plugin, _profile
 # isort: split
 from test_decision_engine import DecisionBooleanAnswer, choice, message
 from astrbot.api.message_components import Plain
-from astrbot_plugin_quick_decision import reply_generator, web_api
+from astrbot_plugin_quick_decision import web_api
 from astrbot_plugin_quick_decision.config_util import PluginSettings, default_graph, load_questions
 from astrbot_plugin_quick_decision.decision_engine import ask_decision, evaluate_post_reply, preview_workflow
 from astrbot_plugin_quick_decision.models import DecisionResult
@@ -42,15 +42,6 @@ class Record:
     def __init__(self, file: str = "", url: str = "") -> None:
         self.file = file
         self.url = url
-
-
-class MessageChain:
-    def __init__(self) -> None:
-        self.chain: list = []
-
-    def message(self, text):
-        self.chain.append(Plain(text))
-        return self
 
 
 class Result:
@@ -363,11 +354,6 @@ class ProactiveVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.universal = FakeUniversalTTS(self.engine)
         self.context = tts_context(self.universal, send_message=send_message)
         self.adapter = UniversalTTSAdapter(self.context)
-        self.chain_patch = patch.object(reply_generator, "MessageChain", MessageChain)
-        self.chain_patch.start()
-
-    async def asyncTearDown(self):
-        self.chain_patch.stop()
 
     async def send(self, decision, *, fallback=True):
         texts: list[str] = []
