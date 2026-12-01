@@ -121,6 +121,12 @@ def _install_astrbot_stubs() -> None:
         def fromFileSystem(cls, path: str) -> Image:
             return cls(path)
 
+    class Record:
+        def __init__(self, file: str = "", url: str = "", text: str | None = None) -> None:
+            self.file = file
+            self.url = url
+            self.text = text
+
     class MessageChain:
         def __init__(self) -> None:
             self.chain: list[object] = []
@@ -134,6 +140,7 @@ def _install_astrbot_stubs() -> None:
     components.Plain = Plain
     components.Reply = Reply
     components.Image = Image
+    components.Record = Record
 
 
 _install_astrbot_stubs()

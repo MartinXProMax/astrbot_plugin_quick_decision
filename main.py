@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -72,7 +73,7 @@ from .reply_generator import (
     send_followup_tools,
 )
 from .session_store import SessionStore
-from .tts_adapter import UniversalTTSAdapter, has_record
+from .tts_adapter import UniversalTTSAdapter
 from .web_api import WebApiMixin
 from .workflow_actions import asked_before_reply, iter_actions
 
@@ -169,15 +170,17 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         else:
             logger.warning("%s", status.message or UNAVAILABLE_HINT)
         tts = self.tts_adapter.status()
-        if tts.plugin_loaded:
+        if tts.backend == "universal":
             logger.info("已对接通用 TTS：version=%s engine=%s %s", tts.plugin_version or "未知",
                         tts.engine or "未配置", tts.message)
             if tts.core_provider:
                 logger.warning("AstrBot 内置 TTS 仍选着提供商 %s：通用 TTS 合成失败的回复会由它再转一次，"
                                "建议把 TTS 提供商留空", tts.core_provider)
+        elif tts.available or tts.plugin_loaded:
+            logger.info("%s", tts.message)
 
     def _tts(self) -> UniversalTTSAdapter | None:
-        """在「外部插件」中启用了通用 TTS 适配时返回适配器。"""
+        """在「外部插件」中启用了通用 TTS 适配时返回适配器；没有可用的通用 TTS 时它改用 AstrBot 内置 TTS。"""
         return self.tts_adapter if self.settings.plugin_enabled("universal_tts") else None
 
     async def _await_voice_tone(self, decision: DecisionResult) -> None:
@@ -193,19 +196,26 @@ class QuickDecisionPlugin(Star, WebApiMixin):
     async def _voice_available(self, scene: str, umo: str = "") -> bool:
         """本轮能否转语音；不能时跳过「是否用语音」等用到语音动作的题。
 
-        给了 umo 时还检查本会话：通用 TTS 的 /tts_bind 0 禁音和 AstrBot 的会话 TTS 开关。
+        给了 umo 时还检查本会话：通用 TTS 的 /tts_bind 0 禁音和 AstrBot 的会话 TTS 开关；
+        改用 AstrBot 内置 TTS 时看本会话生效的配置有没有打开 TTS、选了提供商。
         """
         tts = self._tts()
         proactive = scene.endswith("_proactive")
         if tts is None or (proactive and not self.settings.tts_proactive_voice):
             return False
         status = tts.status()
-        if not (status.available and status.runtime_enabled):
-            return False
         # 流式回复不经过发送前处理，被动回复转不了语音；主动发言不走流式，不受影响。
         if not proactive and status.streaming:
             return False
+        if status.backend == "core" and umo:
+            return await tts.core_tts(umo) is not None
+        if not (status.available and status.runtime_enabled):
+            return False
         return await tts.session_voice_enabled(umo) if umo else True
+
+    def _tone_available(self) -> bool:
+        """只有通用 TTS 能叠加语气；改用 AstrBot 内置 TTS 时跳过设定语气的题。"""
+        return self.tts_adapter.active() is not None
 
     async def terminate(self) -> None:
         # 发送钩子和超时检查随卸载一起停掉，排在回复后面的消息再也等不到本轮结束，这里放行。
@@ -352,6 +362,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 memes=memes,
                 umo=profile.umo,
                 voice_available=voice_available,
+                tone_available=self._tone_available(),
             )
             if not runtime.has_user_messages_after(seen):
                 break
@@ -526,24 +537,31 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             return
         self._schedule_post_decision(result, text, profile.umo, platform_name)
 
-        # 主动发言直接发给平台，不经过官方装饰阶段，通用 TTS 的钩子碰不到，这里替它转语音。
+        # 主动发言直接发给平台，不经过官方装饰阶段，通用 TTS 和内置 TTS 都碰不到，这里替它们转语音。
         # 判断给出发送方式时以判断为准：只发文字就不调用它，发语音则不看它的触发概率。
         mode = result.voice_mode
         tts = self._tts() if settings.tts_proactive_voice and mode != "text" else None
-        voice = None
-        if tts is not None:
+        voice, fallback = None, True
+        if tts is not None and tts.active() is None:
+            async def voice(body):
+                # 改用 AstrBot 内置 TTS；没有判断时按它的触发概率。
+                if mode == "voice" or random.random() <= tts.core_probability(profile.umo):
+                    return await tts.core_record(profile.umo, body)
+                return None
+        elif tts is not None:
             async def voice(body):
                 # 通用 TTS 反正会跳过（超出字数上限或命中跳过规则）时，不必等语气判断。
                 if not tts.would_skip(body):
                     await self._await_voice_tone(result)
                 return await tts.voice_record(profile.umo, body, tone=result.voice_tone, force=mode == "voice")
+            fallback = tts.fallback_to_text()
 
         sent_texts: list[str] = []
         try:
             await send_decision_message(
                 self.context, umo=profile.umo, text=text, resolver=self.meme_adapter,
                 decision=result, dry_run=False, platform_name=platform_name, sent_texts=sent_texts,
-                voice=voice, voice_fallback=tts.fallback_to_text() if tts is not None else True,
+                voice=voice, voice_fallback=fallback,
             )
         finally:
             if sent_texts:
@@ -845,6 +863,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             trigger_event=trigger_event,
             timer_roots=timer_roots,
             voice_available=await self._voice_available(scene, profile.umo),
+            tone_available=self._tone_available(),
         )
         result.dry_run = settings.dry_run
         runtime.last_decision = result
@@ -983,13 +1002,19 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             event.set_extra("_qd_send_before_tts", event.send)
             mode = decision.voice_mode
             tts = self._tts()
-            if tts is not None and mode != "text":
-                # 语气在正文生成后判断，先等它；只发文字、或通用 TTS 反正会跳过这段正文时不用等。
-                if not tts.would_skip(event.get_extra("_qd_undecorated_text") or ""):
-                    await self._await_voice_tone(decision)
-                # 判断要发语音时不看通用 TTS 的触发概率；只给了语气时仍由它按概率决定。
-                if mode == "voice" or decision.voice_tone:
-                    await tts.voice_event(event, decision.voice_tone, force=mode == "voice")
+            if tts is None or mode == "text":
+                return
+            if tts.active() is None:
+                # 改用 AstrBot 内置 TTS：判断要发语音时由这里合成；没有判断时交给它自己的触发概率。
+                if mode == "voice":
+                    await tts.core_voice_event(event)
+                return
+            # 语气在正文生成后判断，先等它；通用 TTS 反正会跳过这段正文时不用等。
+            if not tts.would_skip(event.get_extra("_qd_undecorated_text") or ""):
+                await self._await_voice_tone(decision)
+            # 判断要发语音时不看通用 TTS 的触发概率；只给了语气时仍由它按概率决定。
+            if mode == "voice" or decision.voice_tone:
+                await tts.voice_event(event, decision.voice_tone, force=mode == "voice")
 
     # 晚于通用 TTS（priority=0）执行，消除它留下的影响：
     # - 它不转语音时会把结果改标为普通消息，AstrBot 分段回复只认模型结果，这里改回来；
@@ -1004,10 +1029,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         adapter = self.tts_adapter
         if result is None or result is not event.get_extra("_qd_llm_result"):
             return
-        # 没装通用 TTS 时不动结果类型：别的插件改标普通消息另有用意。
-        if adapter.plugin() is None:
-            return
         text_only = decision.voice_mode == "text" and self._tts() is not None
+        # 没有可用的通用 TTS 时它不会改标结果，这里也不改回：别的插件改标普通消息另有用意。
+        # 改用 AstrBot 内置 TTS 时，只发文字的回合要挡住它按概率转语音。
+        if adapter.active() is None:
+            if text_only:
+                adapter.keep_text(result, event.unified_msg_origin)
+            return
         reverted = adapter.settle(result, voice=not text_only, original=event.get_extra("_qd_llm_components") or [])
         if reverted:
             adapter.drop_send_fallback(event, event.get_extra("_qd_send_before_tts"))
@@ -1034,10 +1062,11 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if runtime is not None and isinstance(decision, DecisionResult):
             text = stream_text or ""
             result = event.get_result()
-            if stream_text is None and result and result.chain:
+            if stream_text is None and result is not None:
                 text = chain_text(result.chain).strip()
-                if not text and has_record(result.chain) and official_text_was_sent(event):
-                    # 通用 TTS 把文字换成了语音（或语音失败后改发了原文），链上已经没有文字。
+                if not text and official_text_was_sent(event):
+                    # 正文换成了语音（AstrBot 不分段时还会把语音从链上取下来单独发），或语音失败后改发了原文，
+                    # 链上已经没有文字。
                     text = (event.get_extra("_qd_undecorated_text") or "").strip()
             if text:
                 self._record_bot_text(runtime.profile, text)
@@ -1093,7 +1122,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if not settings.plugin_enabled("universal_tts"):
             return "已在快速决策中停用通用 TTS 适配，主动发言只发文字"
         status = self.tts_adapter.status()
-        if not status.available:
+        if not status.available or status.backend == "core":
             return status.message or "未对接，按文字发送"
         line = f"通用 TTS {status.plugin_version or ''}，引擎 {status.engine}"
         return f"{line}（{status.message}）" if status.message else line

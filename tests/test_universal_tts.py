@@ -173,15 +173,46 @@ class FakeUniversalTTS:
         self._install_send_fallback(event, result, original_chain)
 
 
-def tts_context(universal=None, *, enable=True, provider_id="", dual_output=False, streaming=False, **extra):
+class CoreProvider:
+    """AstrBot 内置 TTS 的提供商：get_audio 把文字合成为音频文件，返回文件路径。"""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.error: Exception | None = None
+
+    async def get_audio(self, text):
+        if self.error is not None:
+            raise self.error
+        self.texts.append(text)
+        return f"/tmp/astrbot_tts_{len(self.texts)}.wav"
+
+
+def tts_context(universal=None, *, enable=True, provider_id="", dual_output=False, streaming=False,
+                core=None, probability=None, **extra):
     star = SimpleNamespace(star_cls=universal, activated=True, version="1.4.5") if universal else None
+    tts = {"enable": enable, "provider_id": provider_id, "dual_output": dual_output}
+    if probability is not None:
+        tts["trigger_probability"] = probability
+
+    async def using_tts_provider(umo=None):
+        return core
+
     return SimpleNamespace(
         get_registered_star=lambda name: star if name == UNIVERSAL_TTS_STAR_NAME else None,
-        astrbot_config={"provider_tts_settings": {"enable": enable, "provider_id": provider_id,
-                                                  "dual_output": dual_output},
-                        "provider_settings": {"streaming_response": streaming}},
+        astrbot_config={"provider_tts_settings": tts, "provider_settings": {"streaming_response": streaming}},
+        get_using_tts_provider_async=using_tts_provider,
         **extra,
     )
+
+
+async def send_records_first(event, result):
+    """AstrBot 不开分段回复时的 RespondStage：先把语音从结果上取下来，逐条单独发送，再发剩下的组件。"""
+    records = [c for c in result.chain if is_record(c)]
+    result.chain[:] = [c for c in result.chain if not is_record(c)]
+    for record in records:
+        await event.send(result.derive([record]))
+    if result.chain:
+        await event.send(result.derive(result.chain))
 
 
 def tip_states(context, **graph):
@@ -223,14 +254,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
     def test_tips_are_checked_against_current_settings(self):
         universal = FakeUniversalTTS(MimoEngine(), probability=100)
-        # 依次为：触发概率 0、启用 TTS、提供商留空、发送失败回退文字、关闭流式输出、定时回合能判断是否用语音。
-        self.assertEqual(tip_states(tts_context(universal), timer_voice_ready=True), [False, True, True, True, True, True])
+        # 依次为：通用 TTS 触发概率 0、启用 TTS、提供商留空、发送失败回退文字、内置 TTS 触发概率 0、
+        # 关闭流式输出、定时回合能判断是否用语音。用通用 TTS 时内置 TTS 那一项不适用。
+        self.assertEqual(tip_states(tts_context(universal), timer_voice_ready=True),
+                         [False, True, True, True, None, True, True])
         universal.config.update(tts_probability=0, fallback_to_text_on_send_error=False)
         self.assertEqual(tip_states(tts_context(universal, enable=False, provider_id="edge_tts", streaming=True),
                                     timer_voice_ready=False),
-                         [True, False, False, False, False, False])
-        # 没装通用 TTS 时只检查 AstrBot 自己的设置；不给判断配置时定时这一项无法检查。
-        self.assertEqual(tip_states(tts_context()), [None, True, True, None, True, None])
+                         [True, False, False, False, None, False, False])
+        # 没装通用 TTS 时改用内置 TTS：只检查 AstrBot 的设置；不给判断配置时定时这一项无法检查。
+        self.assertEqual(tip_states(tts_context()), [None, True, None, None, False, True, None])
+        self.assertEqual(tip_states(tts_context(provider_id="edge_tts", probability=0)),
+                         [None, True, None, None, True, True, None])
 
     async def test_voice_record_reuses_universal_rules(self):
         engine = MimoEngine()
@@ -473,7 +508,7 @@ class PassiveVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.tmp.cleanup()
 
-    async def round(self, decision, *, send=None, text="今天天气不错"):
+    async def round(self, decision, *, send=None, text="今天天气不错", respond=None):
         event = FakeEvent(text="天气怎么样", at_or_wake=True)
         if send is not None:
             event.send = send
@@ -485,19 +520,21 @@ class PassiveVoiceTests(unittest.IsolatedAsyncioTestCase):
         await self.universal.tts_hook(event)
         await self.plugin.settle_voice_choice(event)
         self.final_kind = result.kind
-        await event.send(result)
+        await (respond(event, result) if respond else event.send(result))
         await self.plugin.after_message_sent(event)
         return event, self.plugin.sessions.recent_logs()[0]
 
     async def test_voice_reply_counts_as_sent_and_keeps_the_text_in_context(self):
-        event, row = await self.round(DecisionResult(action="reply"))
-        delivered = event._sends[0].chain
-        self.assertEqual(len(delivered), 1)
-        self.assertTrue(is_record(delivered[0]))
-        self.assertTrue(row["reply_sent"])
-        self.assertTrue(row["reply_voice"])
-        self.assertEqual(row["reply_text"], "今天天气不错")
-        self.assertEqual(self.plugin.sessions.recent_messages(UMO, 5)[-1].text, "今天天气不错")
+        # 第二遍是 AstrBot 不开分段回复时：语音先从结果上取下来单独发送，发完结果里已经没有它。
+        for respond in (None, send_records_first):
+            event, row = await self.round(DecisionResult(action="reply"), respond=respond)
+            delivered = event._sends[0].chain
+            self.assertEqual(len(delivered), 1)
+            self.assertTrue(is_record(delivered[0]))
+            self.assertTrue(row["reply_sent"])
+            self.assertTrue(row["reply_voice"])
+            self.assertEqual(row["reply_text"], "今天天气不错")
+            self.assertEqual(self.plugin.sessions.recent_messages(UMO, 5)[-1].text, "今天天气不错")
 
     async def test_skipped_voice_still_gets_quote_and_receipt(self):
         self.universal.config["tts_probability"] = 0
@@ -797,6 +834,171 @@ class VoiceQuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(PluginSettings({}).tts_proactive_voice)
         off = PluginSettings({"external_plugins": {"universal_tts": {"proactive_voice": False}}})
         self.assertFalse(off.tts_proactive_voice)
+
+
+class CoreTTSTests(unittest.IsolatedAsyncioTestCase):
+    """没装通用 TTS：语音改用 AstrBot 内置 TTS，同样由判断决定发语音还是文字，没有语气。"""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.plugin, self.main = _make_plugin(self.tmp.name)
+        self.provider = CoreProvider()
+        self.sent: list[list] = []
+        self.fail_voice = False
+        self.use_context()
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def use_context(self, *, probability=0, **extra):
+        async def send_message(umo, chain):
+            if self.fail_voice and any(is_record(c) for c in chain.chain):
+                raise RuntimeError("语音发送失败")
+            self.sent.append(list(chain.chain))
+            return True
+
+        context = tts_context(core=self.provider, provider_id="edge_tts", probability=probability,
+                              conversation_manager=self.plugin.context.conversation_manager,
+                              register_web_api=lambda *a, **k: None, send_message=send_message, **extra)
+        self.plugin.context = context
+        self.plugin.tts_adapter = UniversalTTSAdapter(context)
+
+    async def round(self, decision, *, send=None, text="今天天气不错", respond=None):
+        """官方流水线：本插件的装饰钩子和收尾钩子，再由 RespondStage 调 event.send；没有通用 TTS 的钩子。"""
+        event = FakeEvent(text="天气怎么样", at_or_wake=True)
+        if send is not None:
+            event.send = send
+        with patch.object(self.main, "ask_decision", AsyncMock(return_value=decision)):
+            await self.plugin.on_chat_message(event)
+        result = Result([Plain(text)])
+        event.set_result(result)
+        await self.plugin.on_decorating_result(event)
+        await self.plugin.settle_voice_choice(event)
+        self.final_kind = result.kind
+        await (respond(event, result) if respond else event.send(result))
+        await self.plugin.after_message_sent(event)
+        return event, self.plugin.sessions.recent_logs()[0]
+
+    def test_status_falls_back_to_core_tts(self):
+        status = self.plugin.tts_adapter.status()
+        self.assertEqual((status.backend, status.available, status.plugin_loaded), ("core", True, False))
+        self.assertIn("edge_tts", status.message)
+        self.assertEqual(self.plugin._voice_status_line(self.plugin.settings), status.message)
+        card = next(p for p in self.plugin._external_plugins_payload()["plugins"] if p["id"] == "universal_tts")
+        self.assertEqual(card["status"]["backend"], "core")
+        self.assertIn("edge_tts", {row["label"]: row["value"] for row in card["details"]}["合成语音"])
+        self.assertFalse(self.plugin._tone_available(), "内置 TTS 没有语气")
+        # 通用 TTS 装了但总开关关着：它的钩子什么都不做，同样改用内置 TTS。
+        universal = FakeUniversalTTS(MimoEngine())
+        universal.config["enable"] = False
+        off = UniversalTTSAdapter(tts_context(universal, core=self.provider, provider_id="edge_tts")).status()
+        self.assertEqual((off.backend, off.available, off.plugin_loaded), ("core", True, True))
+        self.assertIn("总开关", off.message)
+        # 内置 TTS 也没选提供商：语音不可用。
+        self.assertIn("TTS 提供商", UniversalTTSAdapter(tts_context()).status().message)
+
+    async def test_voice_questions_follow_the_session_config(self):
+        available = self.plugin._voice_available
+        self.assertTrue(await available("group_passive", UMO))
+        self.assertTrue(await available("group_proactive", UMO))
+        # 只看本会话生效的配置：这个会话的配置没开 TTS，别的会话照常。
+        default = self.plugin.context.astrbot_config
+        muted = {"provider_tts_settings": {"enable": False}}
+        self.use_context(get_config=lambda umo=None: muted if umo == UMO else default)
+        self.assertFalse(await available("group_passive", UMO))
+        self.assertTrue(await available("group_passive", "aiocqhttp:GroupMessage:200"))
+        self.use_context()
+        switch = SimpleNamespace(is_tts_enabled_for_session=AsyncMock(return_value=False))
+        with patch("astrbot_plugin_quick_decision.tts_adapter._session_service_manager", return_value=switch):
+            self.assertFalse(await available("group_passive", UMO), "AstrBot 关了本会话的 TTS")
+        self.use_context(streaming=True)
+        self.assertFalse(await available("group_passive", UMO))
+        self.assertTrue(await available("group_proactive", UMO))
+        self.provider = None
+        self.use_context()
+        self.assertFalse(await available("group_passive", UMO), "没选 TTS 提供商")
+
+    async def test_only_the_tone_question_is_skipped(self):
+        graph = {"version": 6, "questions": [q.to_dict() for q in default_graph()]}
+        settings = PluginSettings({"decision_questions": graph})
+        answers = {"action": choice("reply", reply=1), "address_message": DecisionBooleanAnswer(probability=0),
+                   "length": choice("short", short=1), "use_meme": DecisionBooleanAnswer(probability=0),
+                   "use_voice": DecisionBooleanAnswer(probability=0.9)}
+        result = await ask_decision(SimpleNamespace(decision=SimpleNamespace(ask=AsyncMock(return_value=answers))),
+                                    settings=settings, scene="group_passive", is_private=False,
+                                    messages=[message("m1")], memes=[], at_or_quoted=True,
+                                    voice_available=True, tone_available=False)
+        self.assertFalse(result.failed, result.error)
+        self.assertEqual(result.voice_mode, "voice")
+        self.assertIsNone(result.post_plan, "没有语气，正文生成后不再判断语气")
+
+    async def test_voice_decision_sends_the_reply_as_one_voice(self):
+        text = "今天天气不错。适合出门。"
+        # 第二遍是 AstrBot 不开分段回复时：语音先从结果上取下来单独发送。
+        for respond in (None, send_records_first):
+            event, row = await self.round(DecisionResult(action="reply", voice_mode="voice"), text=text,
+                                          respond=respond)
+            delivered = event._sends[0].chain
+            self.assertEqual(len(delivered), 1)
+            self.assertTrue(is_record(delivered[0]))
+            self.assertEqual(self.provider.texts[-1], text)
+            self.assertEqual(self.final_kind, _LLM_RESULT)
+            self.assertTrue(row["reply_sent"])
+            self.assertTrue(row["reply_voice"])
+            self.assertEqual(self.plugin.sessions.recent_messages(UMO, 5)[-1].text, text)
+
+    async def test_failed_synthesis_sends_text(self):
+        self.provider.error = RuntimeError("TTS 服务不可用")
+        event, row = await self.round(DecisionResult(action="reply", voice_mode="voice"))
+        self.assertEqual([type(c).__name__ for c in event._sends[0].chain], ["Plain"])
+        self.assertTrue(row["reply_sent"])
+        self.assertNotIn("reply_voice", row)
+
+    async def test_voice_send_error_resends_the_text_with_its_quote(self):
+        sent = []
+
+        async def send(message):
+            if any(is_record(c) for c in message.chain):
+                raise RuntimeError("NapCat 拒收语音")
+            sent.append([type(c).__name__ for c in message.chain])
+            return True
+
+        _, row = await self.round(DecisionResult(action="reply", voice_mode="voice", target_message_id="t1"), send=send)
+        self.assertEqual(sent, [["Reply", "Plain"]])
+        self.assertTrue(row["reply_sent"])
+        self.assertNotIn("reply_voice", row)
+
+    async def test_text_decision_blocks_core_tts_only_when_it_would_convert(self):
+        await self.round(DecisionResult(action="reply", voice_mode="text"))
+        self.assertEqual(self.final_kind, _LLM_RESULT, "触发概率为 0：内置 TTS 不会转语音，回复照常分段")
+        self.use_context(probability=0.5)
+        event, _ = await self.round(DecisionResult(action="reply", voice_mode="text"))
+        self.assertEqual(self.final_kind, _GENERAL_RESULT, "触发概率不为 0：标成普通消息挡住内置 TTS")
+        self.assertEqual([type(c).__name__ for c in event._sends[0].chain], ["Plain"])
+        # 没有判断时交给内置 TTS 自己的触发概率：不合成，也不改标。
+        await self.round(DecisionResult(action="reply"))
+        self.assertEqual(self.final_kind, _LLM_RESULT)
+        self.assertEqual(self.provider.texts, [])
+
+    async def test_proactive_rounds_use_core_tts(self):
+        profile = _profile(FakeEvent(umo=UMO))
+
+        async def run(**decision):
+            await self.plugin._self_generate_and_send(
+                profile, DecisionResult(action="proactive", scene="group_proactive", **decision))
+            return self.sent[-1]
+
+        with patch.object(self.main, "generate_text", AsyncMock(return_value="有人在吗")):
+            voiced = await run(voice_mode="voice")
+            self.assertEqual(len(voiced), 1)
+            self.assertTrue(is_record(voiced[0]))
+            self.assertEqual(self.provider.texts, ["有人在吗"])
+            self.assertEqual((await run(voice_mode="text"))[0].text, "有人在吗")
+            self.assertEqual((await run())[0].text, "有人在吗", "没有判断时按触发概率，为 0 只发文字")
+            self.use_context(probability=1)
+            self.assertTrue(is_record((await run())[0]), "触发概率为 1 时转语音")
+            self.fail_voice = True
+            self.assertEqual((await run(voice_mode="voice"))[0].text, "有人在吗", "语音发不出去时改发文字")
 
 
 if __name__ == "__main__":

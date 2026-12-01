@@ -39,13 +39,13 @@ from .models import (
 )
 from .workflow_actions import (
     ACTIONS,
-    VOICE_TOOLS,
     asked_before_reply,
     default_event,
     is_entry,
     iter_actions,
     reachable_ids,
     scene_matches,
+    voice_tools_off,
 )
 
 Question = DecisionBooleanQuestion | DecisionChoiceQuestion
@@ -636,15 +636,15 @@ def _activate_post(specs, outcomes, post_specs):
     return any(s.is_root for s in post_specs)
 
 
-def preview_workflow(settings, scene, choices, *, trigger_event="", voice_available=True):
+def preview_workflow(settings, scene, choices, *, trigger_event="", voice_available=True, tone_available=True):
     """以示例候选和用户指定的有效答案预览，不调用提供商或工具。
 
-    voice_available 为假时与实际运行一致，跳过用到语音动作的题。
+    voice_available、tone_available 为假时与实际运行一致，跳过用到语音动作或设定语气的题。
     """
     message = BufferedMessage("sample_message", "user", "示例用户", "user", "示例消息")
     specs = _build_specs(settings.decision_questions, scene, [message], [], settings,
                          stage=None, trigger_event=trigger_event, catalogs=example_catalogs(),
-                         unavailable_tools=frozenset() if voice_available else VOICE_TOOLS)
+                         unavailable_tools=voice_tools_off(voice_available, tone_available))
     batches, outcomes = [], {}
     before = [s for s in specs if s.stage == "pre_reply"]
     after = [s for s in specs if s.stage == "post_reply"]
@@ -788,10 +788,12 @@ async def ask_decision(
     timer_roots: set[str] | None = None,
     evaluation_time: float | None = None,
     voice_available: bool = False,
+    tone_available: bool = True,
 ) -> DecisionResult:
     """按当前模式评估本轮问题。失败时返回带 error 的结果。
 
-    voice_available 为假时（未对接通用 TTS 或主动发言不转语音），跳过用到语音动作的题。
+    voice_available 为假时（转不了语音或主动发言不转语音），跳过用到语音动作的题；
+    tone_available 为假时（改用 AstrBot 内置 TTS，没有语气）只跳过设定语气的题。
     """
     started = time.monotonic()
     quote_mode = settings.target_quote_mode
@@ -807,7 +809,7 @@ async def ask_decision(
             settings.decision_questions, scene, messages, memes, settings,
             context=context, umo=umo, last_activity=last_activity, stage=None, clock=round_clock,
             trigger_event=trigger_event, timer_roots=timer_roots,
-            unavailable_tools=frozenset() if voice_available else VOICE_TOOLS,
+            unavailable_tools=voice_tools_off(voice_available, tone_available),
         )
         specs = [s for s in all_specs if s.stage == "pre_reply"]
         post_specs = [s for s in all_specs if s.stage == "post_reply"]

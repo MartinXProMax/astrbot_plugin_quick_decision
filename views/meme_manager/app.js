@@ -1419,10 +1419,12 @@ function actionNotes(q, ref, action) {
     notes.push(action.when === "after_send" ? "正文确认发送后再发，本轮不发言就跳过" : "不等正文，本轮不发言也会发送");
   } else if (action.tool === "voice_reply") {
     notes.push("不看通用 TTS 的触发概率；它的字数上限、跳过规则、/tts_off 和会话禁音仍然生效");
+    notes.push("没装通用 TTS 时用 AstrBot 内置 TTS 把整段正文合成一条语音");
   } else if (action.tool === "text_reply") {
     notes.push("通用 TTS 按自己的概率转了语音时，会改回文字发送");
   } else if (action.tool === "voice_tone") {
     notes.push("通用 TTS 合成本轮语音时叠加这个语气：MiMo 引擎追加在原有风格后，Azure 引擎替换原有风格，其他引擎忽略");
+    notes.push("没装通用 TTS、改用 AstrBot 内置 TTS 时没有语气，用到这个动作的题不提问");
   }
   if (action.from && !isAncestor(action.from, q)) notes.push(`「${qName(action.from)}」未提问或未命中时跳过这个动作`);
   return notes;
@@ -2393,14 +2395,17 @@ function pluginBinding(plugin, field) {
 function pluginCondition(plugin) {
   const status = plugin.status || {};
   const version = status.plugin_version ? `（${status.plugin_version}）` : "";
+  // 没有可用的通用 TTS 时语音改用 AstrBot 内置 TTS，不算对接了通用 TTS。
+  const core = status.backend === "core";
   if (pluginState.saved[plugin.id]?.enabled === false) {
     return {
       state: "off", label: "已停用",
-      text: status.available
+      text: status.available && !core
         ? `已检测到${plugin.name}${version}，但在快速决策中停用了适配，不读取它的数据。`
         : `已在快速决策中停用适配。${plugin.name}当前也没有对接。`,
     };
   }
+  if (status.available && core) return { state: "ok", label: "改用内置 TTS", text: status.message };
   if (status.available) return { state: "ok", label: "已对接", text: `已对接${plugin.name}${version}。` };
   return { state: "error", label: "未对接", text: status.message || `没有检测到${plugin.name}，安装并启用后点刷新。` };
 }
@@ -2514,7 +2519,7 @@ function renderPluginTips(plugin) {
     h("summary", null, "避免两个插件重复执行",
       h("span", { class: cls("q-tag", all ? "is-ok" : "is-off") }, all ? "已全部做到" : `已做到 ${done}/${tips.length}`)),
     h("p", { class: "hint" }, `按下面调整${plugin.name}或 AstrBot 的设置，打钩的已经做到。`
-      + (unknown ? "虚线框的读不到对方设置（插件未加载），无法检查。" : "")),
+      + (unknown ? "虚线框的读不到对方设置（插件未加载）或当前用不上，无法检查。" : "")),
     h("ul", { class: "checklist" }, tips.map((tip) => {
       const state = stateOf(tip);
       return h("li", { class: `is-${state}`, title: TIP_STATES[state] },

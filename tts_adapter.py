@@ -11,6 +11,9 @@
 
 以上依赖它 1.4.x 的方法名（tts_hook、_get_engine_for_session）和引擎属性（style、style_prompt）。
 对不上时退回它的默认行为或只发文字，不中断本轮发送。
+
+没装通用 TTS（或它没启用、对不上、总开关关着）时改用 AstrBot 内置 TTS：用本会话的 TTS 提供商的
+get_audio 把整段正文合成一条语音。内置 TTS 没有语气参数，所以这时不判断语气。
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import Plain, Record
 
 from .meme_adapter import read_star_version, unwrap_star
 
@@ -31,10 +34,6 @@ except ImportError:  # 测试桩或旧版本
     ResultContentType = None
 
 UNIVERSAL_TTS_STAR_NAME = "astrbot_plugin_universal_tts"
-UNAVAILABLE_HINT = (
-    "未检测到可用的「通用 TTS」(astrbot_plugin_universal_tts)，回复按文字发送。"
-    "需要语音时请在插件市场安装 CyrilPeng/astrbot_plugin_universal_tts。"
-)
 _LLM_RESULT = getattr(ResultContentType, "LLM_RESULT", "llm_result")
 _GENERAL_RESULT = getattr(ResultContentType, "GENERAL_RESULT", "general_result")
 # 通用 TTS 用来表示「本会话禁音」的绑定值（/tts_bind 0）。
@@ -63,6 +62,14 @@ def _as_bool(value, default: bool) -> bool:
     if isinstance(value, str) and value.strip().lower() in ("true", "false"):
         return value.strip().lower() == "true"
     return default
+
+
+def _trigger_probability(settings: dict) -> float:
+    """AstrBot 内置 TTS 的触发概率，读法与 AstrBot 的发送前处理相同。"""
+    try:
+        return max(0.0, min(float(settings.get("trigger_probability", 1)), 1.0))
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def toned_engine(engine, tone: str):
@@ -109,6 +116,18 @@ def _session_service_manager():
     except Exception:  # noqa: BLE001
         return None
     return SessionServiceManager
+
+
+async def _session_tts_enabled(umo: str) -> bool:
+    """AstrBot 有没有关掉本会话的 TTS；没有这个开关或读不到时按开启处理。"""
+    checker = getattr(_session_service_manager(), "is_tts_enabled_for_session", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(await checker(umo))
+    except Exception:  # noqa: BLE001
+        logger.debug("读取 AstrBot 会话 TTS 开关失败，按开启处理：%s", umo, exc_info=True)
+        return True
 
 
 class _PluginView:
@@ -203,6 +222,10 @@ class TTSStatus:
     dual_output: bool = False
     # AstrBot 的流式输出；读不到配置时为 None。
     streaming: bool | None = None
+    # 由谁合成语音："universal" 通用 TTS；"core" 没有可用的通用 TTS，改用 AstrBot 内置 TTS（没有语气）。
+    backend: str = "universal"
+    # AstrBot 内置 TTS 的触发概率（0～1）。
+    core_probability: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -231,6 +254,15 @@ class UniversalTTSAdapter:
             return None
         return instance
 
+    def active(self):
+        """负责合成语音的通用 TTS 实例：除了 plugin() 的条件，它的插件总开关也要开着。
+
+        为 None 时它的钩子什么都不做，语音改用 AstrBot 内置 TTS。
+        """
+        instance = self.plugin()
+        config = getattr(instance, "config", None) or {}
+        return instance if instance is not None and _as_bool(config.get("enable", True), True) else None
+
     async def session_voice_enabled(self, umo: str) -> bool:
         """本会话能否转语音：没有被 /tts_bind 0 禁音，AstrBot 也没有关掉本会话的 TTS。"""
         instance = self.plugin()
@@ -239,15 +271,7 @@ class UniversalTTSAdapter:
         bindings = getattr(instance, "_session_bindings", None)
         if isinstance(bindings, dict) and bindings.get(umo) == DISABLED_ENGINE:
             return False
-        manager = _session_service_manager()
-        checker = getattr(manager, "is_tts_enabled_for_session", None)
-        if not callable(checker):
-            return True
-        try:
-            return bool(await checker(umo))
-        except Exception:  # noqa: BLE001
-            logger.debug("读取 AstrBot 会话 TTS 开关失败，按开启处理：%s", umo, exc_info=True)
-            return True
+        return await _session_tts_enabled(umo)
 
     def would_skip(self, text: str) -> bool:
         """通用 TTS 会不会按自己的规则跳过这段正文：超出字数上限，或命中跳过规则（代码块、纯链接、自定义正则）。
@@ -305,19 +329,25 @@ class UniversalTTSAdapter:
         config = getattr(instance, "config", None) or {}
         return _as_bool(config.get("fallback_to_text_on_send_error", True), True)
 
-    def _astrbot_config(self):
+    def _astrbot_config(self, umo: str = ""):
+        """AstrBot 配置；给了 umo 时取本会话生效的配置（会话可以绑定别的配置文件），读不到时用默认配置。"""
+        getter = getattr(self.context, "get_config", None)
+        if umo and callable(getter):
+            try:
+                return getter(umo)
+            except Exception:  # noqa: BLE001
+                pass
         config = getattr(self.context, "astrbot_config", None)
         if config is None:
-            getter = getattr(self.context, "get_config", None)
             try:
                 config = getter() if callable(getter) else None
             except Exception:  # noqa: BLE001
                 config = None
         return config
 
-    def _astrbot_section(self, name: str) -> dict | None:
+    def _astrbot_section(self, name: str, umo: str = "") -> dict | None:
         """AstrBot 配置中的一节；读不到配置时为 None。"""
-        config = self._astrbot_config()
+        config = self._astrbot_config(umo)
         if config is None:
             return None
         try:
@@ -326,8 +356,8 @@ class UniversalTTSAdapter:
         except Exception:  # noqa: BLE001
             return None
 
-    def _astrbot_tts_settings(self) -> dict:
-        return self._astrbot_section("provider_tts_settings") or {}
+    def _astrbot_tts_settings(self, umo: str = "") -> dict:
+        return self._astrbot_section("provider_tts_settings", umo) or {}
 
     def _core_provider(self, settings: dict) -> str:
         """AstrBot 内置 TTS 当前选中的提供商；没有选时为空。"""
@@ -358,14 +388,23 @@ class UniversalTTSAdapter:
         common = dict(
             astrbot_tts_enabled=_as_bool(settings.get("enable"), False),
             core_provider=self._core_provider(settings),
+            core_probability=_trigger_probability(settings),
             dual_output=_as_bool(settings.get("dual_output"), False),
             streaming=None if provider is None else _as_bool(provider.get("streaming_response"), False),
         )
-        instance = self.plugin()
+        instance = self.active()
         if instance is None:
-            loaded = registered is not None
-            message = "通用 TTS 已安装但未启用，或版本与适配器不兼容" if loaded else UNAVAILABLE_HINT
-            return TTSStatus(False, loaded, version, message, **common)
+            if self.plugin() is not None:
+                reason = "通用 TTS 的插件总开关已关闭"
+            elif registered is not None:
+                reason = "通用 TTS 已安装但未启用，或版本与适配器不兼容"
+            else:
+                reason = "未安装通用 TTS"
+            ready = common["astrbot_tts_enabled"] and bool(common["core_provider"])
+            message = (f"{reason}，改用 AstrBot 内置 TTS（{common['core_provider']}）合成语音，不支持语气" if ready
+                       else f"{reason}，AstrBot 内置 TTS 也不可用（要打开「启用 TTS」并选一个 TTS 提供商），回复按文字发送。"
+                            "需要语气时安装 CyrilPeng/astrbot_plugin_universal_tts")
+            return TTSStatus(ready, registered is not None, version, message, backend="core", **common)
         config = getattr(instance, "config", None) or {}
         engine = getattr(getattr(instance, "_engine", None), "instance_name", "") or ""
         try:
@@ -382,9 +421,7 @@ class UniversalTTSAdapter:
             fallback_to_text=_as_bool(config.get("fallback_to_text_on_send_error", True), True),
             **common,
         )
-        if not _as_bool(config.get("enable", True), True):
-            status.available, status.message = False, "通用 TTS 的插件总开关已关闭"
-        elif not engine:
+        if not engine:
             status.available, status.message = False, "通用 TTS 还没有可用的引擎，请先在它的页面配置"
         elif not status.astrbot_tts_enabled:
             status.available = False
@@ -467,3 +504,74 @@ class UniversalTTSAdapter:
             return None
         chain = getattr(event.get_result(), "chain", None) or []
         return next((c for c in chain if _is_record(c)), None)
+
+    # --- 没有可用的通用 TTS 时：AstrBot 内置 TTS ---
+
+    async def core_tts(self, umo: str):
+        """本会话的 AstrBot 内置 TTS 提供商：本会话生效的配置开着「启用 TTS」并选了提供商、
+        会话也没关 TTS 时返回，否则为 None。"""
+        if not _as_bool(self._astrbot_tts_settings(umo).get("enable"), False):
+            return None
+        getter = getattr(self.context, "get_using_tts_provider_async", None)
+        try:
+            provider = await getter(umo) if callable(getter) else None
+        except Exception:  # noqa: BLE001
+            logger.debug("读取本会话的 AstrBot TTS 提供商失败：%s", umo, exc_info=True)
+            return None
+        return provider if provider is not None and await _session_tts_enabled(umo) else None
+
+    def core_probability(self, umo: str = "") -> float:
+        """本会话 AstrBot 内置 TTS 的触发概率。"""
+        return _trigger_probability(self._astrbot_tts_settings(umo))
+
+    async def core_record(self, umo: str, text: str):
+        """用本会话的 AstrBot 内置 TTS 把整段正文合成一条语音；不能合成或失败时返回 None。"""
+        text = (text or "").strip()
+        provider = await self.core_tts(umo) if text else None
+        if provider is None:
+            return None
+        try:
+            path = await provider.get_audio(text)
+        except Exception:  # noqa: BLE001
+            logger.exception("调用 AstrBot 内置 TTS 合成语音失败，改发文字：%s", umo)
+            return None
+        # shortcut: 不走 AstrBot 的文件服务（use_file_service），平台要能读到本机文件（aiocqhttp 发送前转成 base64，
+        # 不受影响）；要支持读不到本机文件的平台时再加。
+        return Record(file=path, url=path, text=text) if path else None
+
+    async def core_voice_event(self, event) -> bool:
+        """被动回复：用本会话的 AstrBot 内置 TTS 把正文换成一条语音，与通用 TTS 一样整段一条、不分段。
+
+        语音发送抛错时改发原文，同通用 TTS 的「发送失败时回退为文字」；合成不了时保持文字。
+        """
+        result = event.get_result()
+        chain = list(getattr(result, "chain", None) or ())
+        texts = [c for c in chain if isinstance(c, Plain) and c.text]
+        record = await self.core_record(event.unified_msg_origin, "".join(c.text for c in texts))
+        if record is None:
+            return False
+        # 第一段文字的位置换成语音，其余文字删掉，图片等其他组件保持原位。
+        first = texts[0]
+        result.chain = [record if c is first else c for c in chain if c is first or not isinstance(c, Plain)]
+        send = event.send
+
+        async def send_voice_or_text(message, *args, **kwargs):
+            try:
+                return await send(message, *args, **kwargs)
+            except Exception:
+                parts = list(getattr(message, "chain", None) or ())
+                if not any(c is record for c in parts):
+                    raise
+                logger.warning("语音发送失败，改发文字：%s", event.unified_msg_origin, exc_info=True)
+                fallback = copy.copy(message)
+                fallback.chain = [t for c in parts for t in (texts if c is record else (c,))]
+                return await send(fallback, *args, **kwargs)
+
+        event.send = send_voice_or_text
+        return True
+
+    def keep_text(self, result, umo: str) -> None:
+        """改用 AstrBot 内置 TTS、本轮判断只发文字时挡住内置 TTS：它会按触发概率转语音，就把结果标成普通消息，
+        这条回复随之不按 AstrBot 分段回复分段。触发概率为 0 时它不会转，不用挡。"""
+        if self.core_probability(umo) > 0 and result.is_llm_result():
+            result.set_result_content_type(_GENERAL_RESULT)

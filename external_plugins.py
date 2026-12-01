@@ -35,11 +35,11 @@ class Tip:
             return None
 
 
-def _equals(key: str, expected: Any, *, needs_plugin: bool = False) -> Callable[[dict[str, Any]], bool | None]:
-    """状态里 key 的值是否为 expected；值缺失（或要求对方插件已加载而未加载）时无法判断。"""
+def _equals(key: str, expected: Any, *, backend: str = "") -> Callable[[dict[str, Any]], bool | None]:
+    """状态里 key 的值是否为 expected；值缺失，或给了 backend 而当前不是由它合成语音时，无法判断。"""
 
     def check(status: dict[str, Any]) -> bool | None:
-        if needs_plugin and not status.get("plugin_loaded"):
+        if backend and status.get("backend") != backend:
             return None
         value = status.get(key)
         return None if value is None else value == expected
@@ -83,9 +83,17 @@ def _meme_details(status: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def _tts_details(status: dict[str, Any]) -> list[dict[str, str]]:
+    core = status.get("core_provider") or ""
+    if status.get("backend") == "core":
+        if not status.get("available"):
+            return []
+        return [
+            {"label": "合成语音", "value": f"AstrBot 内置 TTS（{core}），不支持语气"},
+            {"label": "AstrBot TTS 触发概率",
+             "value": f"{round((status.get('core_probability') or 0) * 100)}%（判断给出是否用语音时以判断为准）"},
+        ]
     if not status.get("plugin_loaded"):
         return []
-    core = status.get("core_provider") or ""
     rows = [
         {"label": "当前引擎", "value": status.get("engine") or "未配置"},
         {"label": "合成", "value": "已用 /tts_off 暂停" if status.get("runtime_enabled") is False
@@ -121,23 +129,27 @@ EXTERNAL_PLUGINS: dict[str, ExternalPlugin] = {
             repo="CyrilPeng/astrbot_plugin_universal_tts",
             summary="每轮由判断决定正文发语音还是文字、用什么语气，不再按通用 TTS 的触发概率；"
                     "合成仍用通用 TTS 的引擎，并遵守它的字数上限、跳过规则、/tts_off 和会话禁音。"
-                    "语音替换文字发出，不会再发一遍原文；冷场和定时发言同样适用，语音送达后照常记录回复、补发表情。",
+                    "语音替换文字发出，不会再发一遍原文；冷场和定时发言同样适用，语音送达后照常记录回复、补发表情。"
+                    "没装通用 TTS 时改用 AstrBot 内置 TTS 合成，同样由判断决定发语音还是文字，但没有语气。",
             adapter_attr="tts_adapter",
             actions=("voice_reply", "text_reply", "voice_tone"),
             default_questions=("use_voice", "voice_tone"),
             tips=(Tip("把通用 TTS 的「触发概率」设为 0，是否转语音交给判断决定",
-                      _equals("probability", 0, needs_plugin=True)),
-                  Tip("在 AstrBot 配置里打开「启用 TTS」，通用 TTS 以这个开关为准",
+                      _equals("probability", 0, backend="universal")),
+                  Tip("在 AstrBot 配置里打开「启用 TTS」，通用 TTS 和内置 TTS 都以这个开关为准",
                       _equals("astrbot_tts_enabled", True)),
-                  Tip("AstrBot 的「TTS 提供商」留空：选了提供商时，为免内置 TTS 把只发文字的回复转成语音，"
+                  Tip("用通用 TTS 时，AstrBot 的「TTS 提供商」留空：选了提供商时，为免内置 TTS 把只发文字的回复转成语音，"
                       "这些回复按普通消息发送，AstrBot 分段回复不生效",
-                      _equals("core_provider", "")),
+                      _equals("core_provider", "", backend="universal")),
                   Tip("保持通用 TTS 的「发送失败时回退为文字」开启，语音发不出去时改发原文",
-                      _equals("fallback_to_text", True, needs_plugin=True)),
+                      _equals("fallback_to_text", True, backend="universal")),
+                  Tip("改用 AstrBot 内置 TTS 时，把 AstrBot 的「TTS 触发概率」设为 0，是否转语音交给判断决定；"
+                      "不为 0 时，只发文字的回复按普通消息发送，AstrBot 分段回复不生效",
+                      _equals("core_probability", 0, backend="core")),
                   Tip("在 AstrBot 配置里关闭流式输出，流式回复不会转成语音",
                       _equals("streaming", False)),
                   Tip("有定时发言的题时，让「是否用语音」（use_voice）也从定时题的发言选项触发，"
-                      "否则定时消息按通用 TTS 的触发概率决定，概率为 0 时只发文字",
+                      "否则定时消息按 TTS 自己的触发概率决定，概率为 0 时只发文字",
                       _equals("timer_voice_ready", True))),
             details=_tts_details,
         ),

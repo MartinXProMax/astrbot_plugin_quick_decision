@@ -23,8 +23,15 @@ ACTIONS = {
     "voice_tone": {"label": "设定语音语气", "stages": ["pre_reply", "post_reply"], "parameters": ["text"],
                    "required": ["text"]},
 }
-# 需要通用 TTS 的动作；语音不可用时，用到它们的题在运行时跳过。
+# 需要能转语音的动作；语音不可用时，用到它们的题在运行时跳过。
 VOICE_TOOLS = frozenset({"voice_reply", "text_reply", "voice_tone"})
+
+
+def voice_tools_off(voice_available: bool, tone_available: bool = True) -> frozenset:
+    """本轮不可用的语音动作：不能转语音时全都不可用；改用 AstrBot 内置 TTS 时只是不能设定语气。"""
+    if not voice_available:
+        return VOICE_TOOLS
+    return frozenset() if tone_available else frozenset({"voice_tone"})
 
 
 def default_event(scene) -> str:

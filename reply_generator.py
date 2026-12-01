@@ -257,7 +257,9 @@ def install_group_quote_guard(event, decision: DecisionResult, *, on_stream_end=
             # 官方 derive 复用装饰后的组件。其他插件新建的消息即使同文也独立发送。
             # 语音发送失败时，通用 TTS 改发的是装饰钩子当时的原始组件。
             own = [*result.chain, *(event.get_extra("_qd_llm_components") or ())]
-            if not any(c is item for c in chain if not _is_reply_component(c) for item in own):
+            # AstrBot 不分段发送时先把语音从结果上取下来单独发，这时链上已经没有它：本轮结果里只有语音的一条就是正文转成的。
+            voice_only = own_result and has_record(chain) and not chain_text(chain).strip()
+            if not voice_only and not any(c is item for c in chain if not _is_reply_component(c) for item in own):
                 return await original(message, *args, **kwargs)
             if result is not last_result:
                 last_result, quoted = result, False

@@ -315,6 +315,7 @@ class WebApiMixin:
                         timer_roots=set(snapshot["timer_roots"]) if snapshot.get("timer_roots") is not None else None,
                         evaluation_time=snapshot.get("evaluated_at"),
                         voice_available=await self._voice_available(scene, str(item.get("umo") or "")),
+                        tone_available=self._tone_available(),
                     )
                     post = None
                     if result.post_plan and item.get("reply_text"):
@@ -384,7 +385,7 @@ class WebApiMixin:
             return error_response(error, status_code=400)
         voice = await self._voice_available(payload["scene"])
         return json_response(preview_workflow(settings, payload["scene"], choices, trigger_event=trigger_event,
-                                              voice_available=voice))
+                                              voice_available=voice, tone_available=self._tone_available()))
 
     async def web_decision_config(self):
         if request.method == "GET":
@@ -575,7 +576,8 @@ class WebApiMixin:
                 "name": plugin.name,
                 "repo": plugin.repo,
                 "summary": plugin.summary,
-                "status": {key: status.get(key) for key in ("available", "plugin_loaded", "plugin_version", "message")},
+                "status": {key: status.get(key)
+                           for key in ("available", "plugin_loaded", "plugin_version", "message", "backend")},
                 "details": plugin.details(status) if plugin.details else [],
                 "fields": list(plugin_fields(plugin.id)),
                 "values": self._plugin_values(plugin.id),
