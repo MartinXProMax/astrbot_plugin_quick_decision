@@ -32,7 +32,8 @@ from .plugin_paths import MEME_MANAGER_DATA_NAME, load_plugin_data_dir
 
 MEME_MANAGER_STAR_NAME = "meme_manager"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+# 与表情包管理器的 _ensure_pack_id 一致：2–64 位小写字母、数字或 ._-，不以点结尾（_mine、-pack 都合法）。
+PACK_ID_RE = re.compile(r"^[a-z0-9._-]{1,63}[a-z0-9_-]$")
 ENTRY_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 UNAVAILABLE_HINT = (
     "未检测到可用的「表情包管理器」(meme_manager)。"
@@ -63,7 +64,8 @@ def _load_json(path: Path, default: Any) -> Any:
         return default
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+    # ValueError 同时包括 JSON 格式错误和不是 UTF-8 编码的文件。
+    except (OSError, ValueError) as exc:
         logger.warning("读取 %s 失败：%s", path, exc)
         return default
     return data if data is not None else default
@@ -189,48 +191,6 @@ def meme_manager_settings(registered: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         probability = None
     return {"send_tool_enabled": bool(tool), "send_probability": probability}
-
-
-def discover_meme_manager_data_dir(
-    context: Any | None = None, explicit: Path | None = None
-) -> Path | None:
-    if explicit is not None:
-        return Path(explicit)
-    registered = None
-    if context is not None and hasattr(context, "get_registered_star"):
-        try:
-            registered = context.get_registered_star(MEME_MANAGER_STAR_NAME)
-        except Exception:  # noqa: BLE001
-            registered = None
-    instance = unwrap_star(registered)
-    for obj in (instance, registered):
-        if obj is None:
-            continue
-        for attr in ("PLUGIN_DATA_DIR", "plugin_data_dir", "data_dir"):
-            value = getattr(obj, attr, None)
-            if value:
-                path = Path(value)
-                if path.is_dir():
-                    return path
-        module = getattr(obj, "__module__", "") or ""
-        if module.startswith("meme_manager"):
-            try:
-                import meme_manager.config as mm_config  # type: ignore
-
-                value = getattr(mm_config, "PLUGIN_DATA_DIR", None)
-                if value:
-                    path = Path(value)
-                    if path.is_dir():
-                        return path
-            except Exception:  # noqa: BLE001
-                pass
-    try:
-        path = load_plugin_data_dir(MEME_MANAGER_DATA_NAME, create=False)
-        if path.is_dir():
-            return path
-    except Exception:  # noqa: BLE001
-        return None
-    return None
 
 
 def _semantic_captions(pack_dir: Path) -> dict[str, dict[str, Any]]:
@@ -413,7 +373,14 @@ class MemeManagerAdapter:
         return registered
 
     def resolve_data_dir(self) -> Path | None:
-        return discover_meme_manager_data_dir(self.context, self._explicit_data_dir)
+        # 表情包管理器的 PLUGIN_DATA_DIR 是模块变量，不挂在插件实例上；它指向的就是这里算出的目录。
+        if self._explicit_data_dir is not None:
+            return self._explicit_data_dir
+        try:
+            path = load_plugin_data_dir(MEME_MANAGER_DATA_NAME, create=False)
+        except Exception:  # noqa: BLE001
+            return None
+        return path if path.is_dir() else None
 
     def status(self) -> AdapterStatus:
         registered = self.get_registered_star()
@@ -477,11 +444,16 @@ class MemeManagerAdapter:
         if data_dir is None:
             return []
         packs = self._registry(data_dir)
-        cache_key = self._candidate_cache_key(data_dir, packs)
-        cached = self._candidate_cache.get(include_undesc)
-        if cached and cached[0] == cache_key and cached[1] == self._derived_stamps(cached[2]):
-            return cached[2]
-        candidates = self._scan(data_dir, packs, include_undesc=include_undesc)
+        try:
+            cache_key = self._candidate_cache_key(data_dir, packs)
+            cached = self._candidate_cache.get(include_undesc)
+            if cached and cached[0] == cache_key and cached[1] == self._derived_stamps(cached[2]):
+                return cached[2]
+            candidates = self._scan(data_dir, packs, include_undesc=include_undesc)
+        except OSError as exc:
+            # 文件夹读不了或扫描时被删：按没有表情处理，不能让每轮判断都跟着失败。
+            logger.warning("读取表情包图库失败，本轮不配图：%s", exc)
+            return []
         self._candidate_cache[include_undesc] = (cache_key, self._derived_stamps(candidates), candidates)
         return candidates
 

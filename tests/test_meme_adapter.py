@@ -271,6 +271,27 @@ class MemeAdapterTests(unittest.TestCase):
             names = [item.path.name for item in adapter.list_candidates(include_undesc=include_undesc)]
             self.assertEqual(names, ["smile.png"], include_undesc)
 
+    def test_unreadable_gallery_means_no_memes_instead_of_an_error(self) -> None:
+        # 每轮判断都要列图库；读不了的文件夹或非 UTF-8 的元数据若让异常漏出，所有会话的判断都会失败。
+        _make_pack(self.manager_dir, "pack-a", [("smile.png", PNG, "微笑点头")])
+        adapter = MemeManagerAdapter(data_dir=self.manager_dir, require_plugin=False)
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            self.assertEqual(adapter.described_catalog(), [])
+            self.assertTrue(adapter.status().available)
+        semantic_path = self.manager_dir / "packs/pack-a/semantic_metadata.json"
+        semantic_path.write_bytes(semantic_path.read_text(encoding="utf-8").encode("gbk"))
+        self.assertEqual(adapter.described_catalog(), [])
+
+    def test_pack_ids_follow_meme_manager_rules(self) -> None:
+        # 表情包管理器允许 _ 或 - 开头的图包 ID；以点结尾的（包括 ..）仍然不读。
+        _make_pack(self.manager_dir, "_mine", [("smile.png", PNG, "微笑点头")])
+        adapter = MemeManagerAdapter(data_dir=self.manager_dir, require_plugin=False)
+        self.assertEqual([item["description"] for item in adapter.described_catalog()], ["微笑点头"])
+        self.assertTrue(adapter.status().packs[0]["present"])
+        from astrbot_plugin_quick_decision import meme_adapter as module
+
+        self.assertIsNone(module._safe_pack_dir(self.manager_dir / "packs", ".."))
+
     def test_missing_file_and_updated_description_sync(self) -> None:
         _make_pack(self.manager_dir, "pack-a", [("smile.png", PNG, "微笑点头")])
         adapter = MemeManagerAdapter(data_dir=self.manager_dir, require_plugin=False)
