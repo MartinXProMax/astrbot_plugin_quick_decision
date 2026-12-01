@@ -31,7 +31,10 @@ def default_official_agent_would_run(
 
 
 def suppress_default_official_agent(event) -> None:
-    """禁止本事件再走官方默认 LLM，保留插件 yield 的 ProviderRequest。"""
+    """禁止本事件再走官方默认 LLM，保留插件 yield 的 ProviderRequest。
+
+    不用 stop_event：它会让优先级更低的其他插件处理器也收不到这条消息。
+    """
     setter = getattr(event, "should_call_llm", None)
     if callable(setter):
         setter(True)

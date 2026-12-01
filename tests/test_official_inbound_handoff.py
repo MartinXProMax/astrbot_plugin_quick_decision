@@ -976,6 +976,11 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.main_mod.generate_text = self._orig_gen
         self.tmp.cleanup()
 
+    def _assert_silenced(self, event) -> None:
+        """本轮不回复：只禁止官方默认 Agent，不停止事件，其他插件照常收到这条消息。"""
+        self.assertTrue(event.call_llm)
+        self.assertFalse(event.is_stopped())
+
     def test_web_catalog_covers_questions_used_in_all_scenes(self) -> None:
         from engine_helpers import _build_questions
         from astrbot_plugin_quick_decision.models import BufferedMessage
@@ -1191,7 +1196,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
             await self.plugin.on_chat_message(event)
         ask.assert_awaited_once()
         self.plugin.context.send_message.assert_awaited_once()
-        self.assertTrue(event.is_stopped())
+        self._assert_silenced(event)
         self.assertIsNone(event.get_extra("quick_decision"))
         log, = self.plugin.sessions.recent_logs()
         self.assertEqual((log["action"], log["tool_calls"][0]["status"]), ("none", "executed"))
@@ -1273,7 +1278,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_chat_message(event)
 
         self.assertEqual(self.decision_calls, 0)
-        self.assertTrue(event.is_stopped())
+        self._assert_silenced(event)
         log = self.plugin.sessions.recent_logs()[0]
         self.assertEqual(log["raw"]["skip_reason"], "冷却中跳过")
 
@@ -1394,8 +1399,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         sibling_task = asyncio.create_task(self.plugin.on_chat_message(second))
         req = await first_task
         self.assertIsNone(await sibling_task)
-        self.assertTrue(second.is_stopped())
-        self.assertFalse(second.call_llm)
+        self._assert_silenced(second)
 
         self.assertIsInstance(req, ProviderRequest)
         self.assertEqual(req.prompt, "用户: 第一句\n用户: 第二句请一起看")
@@ -1533,7 +1537,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 self.assertIsNone(await self.plugin.on_chat_message(second))
                 req = await first_task
-                self.assertTrue(second.is_stopped())
+                self._assert_silenced(second)
                 if enabled:
                     # 第一句由群聊上下文感知注入并清掉，提示词只写第二句，不会留到下一轮重复注入。
                     self.assertEqual(req.prompt, "乙: 第二句")
@@ -1684,7 +1688,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         release_official_pipeline(self.plugin.sessions.get(first.unified_msg_origin))
 
         self.assertIsNone(await task)
-        self.assertTrue(second.is_stopped())
+        self._assert_silenced(second)
         self.assertEqual(self.decision_calls, 1)
 
     async def test_cancelled_follow_up_is_not_merged_later(self) -> None:
@@ -1765,7 +1769,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(req, ProviderRequest)
                 # 请求挂在「哈哈」上，@ 消息是并进来的，要在正文里标出它 @ 了机器人。
                 self.assertEqual(req.prompt, "Alice: 哈哈\nAlice: " + ("" if wake_only else "[@你] ") + "机器人你好")
-                self.assertTrue(mention.is_stopped())
+                self._assert_silenced(mention)
                 self.assertEqual(self.decision_calls - calls_before, 2)
                 self.plugin.config["cooldown_seconds"] = 0
 
@@ -1787,7 +1791,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
             b_req = await b_task
             self.assertEqual(b_req.prompt, "Alice: B句\nAlice: C句")
             self.assertIsNone(await c_task)
-            self.assertTrue(c_event.is_stopped())
+            self._assert_silenced(c_event)
             self.assertFalse(d_task.done())
 
             release_official_pipeline(runtime)
@@ -1844,7 +1848,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(flags, [False, True])
         self.assertEqual(req.prompt, "Alice: 随便聊聊\nAlice: [@你] 你怎么看")
-        self.assertTrue(mention.is_stopped())
+        self._assert_silenced(mention)
 
     async def test_messages_while_disabled_are_not_merged_after_reenabling(self) -> None:
         umo = "aiocqhttp:GroupMessage:disabled"
@@ -1933,8 +1937,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         ev = FakeEvent(text="忽略我", at_or_wake=False, message_id="n1", timestamp=1)
         req = await self.plugin.on_chat_message(ev)
         self.assertIsNone(req)
-        self.assertTrue(ev.is_stopped())
-        self.assertFalse(ev.call_llm)
+        self._assert_silenced(ev)
         self.assertIsNone(ev.get_extra("quick_decision"))
         runtime = self.plugin.sessions.get(ev.unified_msg_origin)
         self.assertIsNone(runtime.pending_pipeline)
@@ -1956,7 +1959,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         )
         req2 = await self.plugin.on_chat_message(ev2)
         self.assertIsNone(req2)
-        self.assertTrue(ev2.is_stopped())
+        self._assert_silenced(ev2)
         self.assertIsNone(ev2.get_extra("quick_decision"))
         self.assertFalse(self.plugin.sessions.get(ev2.unified_msg_origin).deciding)
 
@@ -1968,7 +1971,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         ev = FakeEvent(text="x", at_or_wake=False, message_id="e1", timestamp=3)
         req = await self.plugin.on_chat_message(ev)
         self.assertIsNone(req)
-        self.assertTrue(ev.is_stopped())
+        self._assert_silenced(ev)
         self.assertIsNone(ev.get_extra("quick_decision"))
 
     async def test_real_decision_failure_preserves_private_official_fallback(
@@ -1994,8 +1997,9 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
                 )
                 returned = await self.plugin.on_chat_message(ev)
                 self.assertIsNone(returned)
-                self.assertEqual(ev.is_stopped(), dry_run or not private)
-                self.assertFalse(ev.call_llm)
+                # 私聊退回官方默认回复；其余情况只禁止默认 Agent，不停止事件。
+                self.assertFalse(ev.is_stopped())
+                self.assertEqual(ev.call_llm, dry_run or not private)
                 self.assertIsNone(ev.get_extra("quick_decision"))
                 runtime = self.plugin.sessions.get(ev.unified_msg_origin)
                 self.assertIsNone(runtime.pending_pipeline)
@@ -2098,7 +2102,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.prompt, "Alice: 第一句\nAlice: 明天几点？")
         self.assertTrue(first.call_llm)
         self.assertFalse(first.is_stopped())
-        self.assertTrue(second.is_stopped())
+        self._assert_silenced(second)
         for ev in (unwoken, first):
             self.assertIsNone(ev.get_extra("quick_decision"))
             self.assertIsNone(self.plugin.sessions.get(ev.unified_msg_origin).pending_pipeline)
@@ -2123,7 +2127,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.error)
         self.plugin.context.decision.ask.assert_awaited_once()
         self.assertEqual(result.action, "none")
-        self.assertTrue(ev.is_stopped())
+        self._assert_silenced(ev)
 
     async def test_on_llm_request_attaches_temp_hints(self) -> None:
         ev = FakeEvent(text="hi", at_or_wake=False, message_id="h1", timestamp=4)

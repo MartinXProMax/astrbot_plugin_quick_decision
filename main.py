@@ -281,7 +281,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 # 插件已卸载：不再判断，交还官方默认流程。
                 return None
             if seq <= runtime.consumed_seq:
-                event.stop_event()
+                suppress_default_official_agent(event)
                 return None
             runtime.deciding = True
             try:
@@ -331,7 +331,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if memes is None:
             runtime.consumed_seq = max(runtime.consumed_seq, seen)
             await self._log_skip(settings, runtime, scene, "message_received", skip_reason)
-            event.stop_event()
+            suppress_default_official_agent(event)
             return
 
         # 决策进行中若仍有新消息，最多再判断两次，保证只发出一轮回复。
@@ -381,14 +381,14 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                     return None
                 logger.warning("私聊判断失败，将退回官方纯文字回复：%s", result.error)
                 return request
-            event.stop_event()
+            suppress_default_official_agent(event)
             return
 
         if not settings.dry_run:
             await run_tools(self.context, umo=profile.umo, resolver=self.meme_adapter, decision=result, when="on_match")
         if not result.should_speak():
             await self._log_decision(profile, result)
-            event.stop_event()
+            suppress_default_official_agent(event)
             return
 
         # 判断期间可能刚发过言进入冷却，或改了插话开关，按判断前的同一规则再看一次。
@@ -396,12 +396,12 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             skip_tools(result, "群聊插话已关闭或会话冷却中")
             await self._log_decision(profile, result)
             logger.info("会话处于冷却中，跳过群聊插话：%s", profile.umo)
-            event.stop_event()
+            suppress_default_official_agent(event)
             return
 
         if settings.dry_run:
             await self._log_decision(profile, result)
-            event.stop_event()
+            suppress_default_official_agent(event)
             logger.info(
                 "试运行：将不会发送决策结果 %s / %s", profile.umo, result.action
             )
@@ -427,7 +427,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         """群聊未 @ 插话、未唤醒的私聊，或本轮合并了多条用户消息：构造公开 request_llm。
 
         主生成事件不 stop_event，以免跳过装饰/发送/after-send；用 should_call_llm(True)
-        阻止默认第二条 Agent。兄弟事件仍在 on_chat_message 里 stop_event。
+        阻止默认第二条 Agent。兄弟事件在 on_chat_message 里同样只禁止默认 Agent。
 
         Returns:
             (request, None)；取消本轮生成时为 (None, 原因)。
