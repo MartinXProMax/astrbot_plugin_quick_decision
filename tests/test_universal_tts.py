@@ -732,6 +732,14 @@ class PassiveVoiceTests(unittest.IsolatedAsyncioTestCase):
         with patch("astrbot_plugin_quick_decision.tts_adapter._session_service_manager", return_value=broken):
             self.assertTrue(await self.plugin._voice_available("group_passive", UMO), "读不到开关时按开启处理")
 
+        # /tts_switch 0 关了全局默认引擎：只有用 /tts_bind 绑了引擎的会话能转语音。
+        self.universal.config["active_engine"] = "__disabled__"
+        self.universal._engine = None
+        self.universal._session_bindings[UMO] = "mimo"
+        self.assertEqual(self.plugin.tts_adapter.status().engine, "全局已关闭")
+        self.assertTrue(await self.plugin._voice_available("group_passive", UMO))
+        self.assertFalse(await self.plugin._voice_available("group_passive", "aiocqhttp:GroupMessage:200"))
+
     async def test_decision_skips_voice_questions_for_muted_session(self):
         self.universal._session_bindings[UMO] = "__disabled__"
         self.plugin.config["decision_questions"] = {"version": 6, "questions": [q.to_dict() for q in default_graph()]}

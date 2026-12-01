@@ -99,8 +99,7 @@ def _tts_details(status: dict[str, Any]) -> list[dict[str, str]]:
         {"label": "合成", "value": "已用 /tts_off 暂停" if status.get("runtime_enabled") is False
          else f"通用 TTS 触发概率 {status.get('probability', 100)}%（判断给出是否用语音时以判断为准）"},
         {"label": "AstrBot「启用 TTS」", "value": "已打开" if status.get("astrbot_tts_enabled") else "未打开（通用 TTS 不会合成）"},
-        {"label": "AstrBot 内置 TTS 提供商",
-         "value": f"{core}（通用 TTS 合成失败时会接手）" if core else "未选择"},
+        {"label": "AstrBot 内置 TTS 提供商", "value": core or "未选择"},
     ]
     if core and status.get("dual_output"):
         rows.append({"label": "注意", "value": "内置 TTS 开着「同时输出语音和文字」，由它接手的回复会语音、文字各发一遍"})

@@ -174,8 +174,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             logger.info("已对接通用 TTS：version=%s engine=%s %s", tts.plugin_version or "未知",
                         tts.engine or "未配置", tts.message)
             if tts.core_provider:
-                logger.warning("AstrBot 内置 TTS 仍选着提供商 %s：通用 TTS 合成失败的回复会由它再转一次，"
-                               "建议把 TTS 提供商留空", tts.core_provider)
+                logger.warning("AstrBot 内置 TTS 仍选着提供商 %s，建议把 TTS 提供商留空", tts.core_provider)
         elif tts.available or tts.plugin_loaded:
             logger.info("%s", tts.message)
 

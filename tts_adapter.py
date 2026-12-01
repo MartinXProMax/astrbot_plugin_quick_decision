@@ -264,12 +264,13 @@ class UniversalTTSAdapter:
         return instance if instance is not None and _as_bool(config.get("enable", True), True) else None
 
     async def session_voice_enabled(self, umo: str) -> bool:
-        """本会话能否转语音：没有被 /tts_bind 0 禁音，AstrBot 也没有关掉本会话的 TTS。"""
+        """本会话能否转语音：没有被 /tts_bind 0 禁音，没有全局引擎时绑了引擎，AstrBot 也没有关掉本会话的 TTS。"""
         instance = self.plugin()
         if instance is None:
             return False
         bindings = getattr(instance, "_session_bindings", None)
-        if isinstance(bindings, dict) and bindings.get(umo) == DISABLED_ENGINE:
+        bound = bindings.get(umo) if isinstance(bindings, dict) else None
+        if bound == DISABLED_ENGINE or (not bound and getattr(instance, "_engine", None) is None):
             return False
         return await _session_tts_enabled(umo)
 
@@ -406,7 +407,9 @@ class UniversalTTSAdapter:
                             "需要语气时安装 CyrilPeng/astrbot_plugin_universal_tts")
             return TTSStatus(ready, registered is not None, version, message, backend="core", **common)
         config = getattr(instance, "config", None) or {}
-        engine = getattr(getattr(instance, "_engine", None), "instance_name", "") or ""
+        # /tts_switch 0 关了全局默认引擎时，用 /tts_bind 绑了引擎的会话照常合成，不算没有引擎。
+        engine = ("全局已关闭" if str(config.get("active_engine", "")).strip() == DISABLED_ENGINE
+                  else getattr(getattr(instance, "_engine", None), "instance_name", "") or "")
         try:
             probability = int(config.get("tts_probability", 100))
         except (TypeError, ValueError):

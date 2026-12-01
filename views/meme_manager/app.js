@@ -1423,7 +1423,7 @@ function actionNotes(q, ref, action) {
   } else if (action.tool === "text_reply") {
     notes.push("通用 TTS 按自己的概率转了语音时，会改回文字发送");
   } else if (action.tool === "voice_tone") {
-    notes.push("通用 TTS 合成本轮语音时叠加这个语气：MiMo 引擎追加在原有风格后，Azure 引擎替换原有风格，其他引擎忽略");
+    notes.push("通用 TTS 合成本轮语音时叠加这个语气：MiMo V2.5 追加在原有风格后，MiMo VoiceClone 补进风格提示，Azure 替换原有风格，其他引擎（含 MiMo VoiceDesign）忽略");
     notes.push("没装通用 TTS、改用 AstrBot 内置 TTS 时没有语气，用到这个动作的题不提问");
   }
   if (action.from && !isAncestor(action.from, q)) notes.push(`「${qName(action.from)}」未提问或未命中时跳过这个动作`);

@@ -37,10 +37,10 @@
 用到语音动作的题只在能转语音时提问。以下情况会直接跳过，不多花一次判断：
 
 - 没装通用 TTS（或者装了但没对上、总开关关着），AstrBot 内置 TTS 也不可用：本会话所用的配置没打开「启用 TTS」或没选 TTS 提供商；
-- 改用 AstrBot 内置 TTS 时，只跳过用到「设定语音语气」的题（如 `voice_tone`），`use_voice` 照常提问；
+- 改用 AstrBot 内置 TTS 时，只跳过用到「设定语音语气」的题（如 `voice_tone`），`use_voice` 照常提问。别把语气动作和「正文转成语音」「正文只发文字」放进同一道题，否则这道题会整道跳过；
 - 「外部插件」里停用了它；
 - AstrBot「启用 TTS」未打开，或用 `/tts_off` 暂停了；
-- 本会话用 `/tts_bind 0` 禁了音，或 AstrBot 关了本会话的 TTS；
+- 本会话用 `/tts_bind 0` 禁了音，或者通用 TTS 用 `/tts_switch 0` 关了全局默认引擎而本会话没有 `/tts_bind` 绑引擎，或者 AstrBot 关了本会话的 TTS；
 - 被动回合并且 AstrBot 开着流式输出（流式回复转不了语音；冷场、定时发言不走流式，不受影响）；
 - 冷场、定时回合并且关了「冷场和定时发言也转语音」。
 
@@ -107,7 +107,7 @@ QQ 语音不能带引用气泡，所以「回复哪一条」选出的目标消�
 - **MiMo V2.5-TTS**：语气追加在原有风格词之后，例如原风格「温柔，慵懒」加上「开心」，实际发送 `(温柔 慵懒 开心)`。
 - **Azure**：`express-as` 只能有一个 style，本轮语气替换原 style。默认的中文语气会换成 Azure 风格名：开心 → `cheerful`、温柔 → `gentle`、俏皮 → `affectionate`、难过 → `sad`、生气 → `angry`（另有平静、兴奋、友好、严肃等常见说法）；也可以直接填 Azure 风格名。换不成英文名的语气不替换，保留引擎原有的 style。
 - **MiMo VoiceClone**：在 `style_prompt` 末尾补一句「用「开心」的语气朗读。」
-- **其他引擎**（OpenAI 兼容、火山、阿里、ElevenLabs、自定义 HTTP）：没有风格参数，忽略语气。
+- **其他引擎**（MiMo VoiceDesign、OpenAI 兼容、火山、阿里、ElevenLabs、自定义 HTTP）：没有风格参数，忽略语气。
 
 ## 没装通用 TTS：改用 AstrBot 内置 TTS
 
@@ -130,8 +130,8 @@ QQ 语音不能带引用气泡，所以「回复哪一条」选出的目标消�
 
 - 插件名 `astrbot_plugin_universal_tts`；
 - 方法 `tts_hook`、`_get_engine_for_session`、`_should_skip_tts`；
-- 会话绑定 `_session_bindings`（禁音值 `__disabled__`）和发送包装 `_send_with_fallback`（标记 `_universal_tts_send_wrapped`）；
-- 配置项 `tts_probability`、`fallback_to_text_on_send_error`、`tts_text_limit_enable`、`tts_text_limit`；
+- 全局引擎 `_engine`、会话绑定 `_session_bindings`（禁音值 `__disabled__`）和发送包装 `_send_with_fallback`（标记 `_universal_tts_send_wrapped`）；
+- 配置项 `active_engine`、`tts_probability`、`fallback_to_text_on_send_error`、`tts_text_limit_enable`、`tts_text_limit`；
 - 引擎属性 `style`、`style_prompt`、`role`、`_get_client`。
 
 对不上时有三种情况：
