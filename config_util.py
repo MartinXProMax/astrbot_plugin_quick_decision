@@ -753,7 +753,10 @@ def load_questions(value, *, strict=False, legacy_threshold=0.5, legacy_temperat
 
     版本 7 以前的配置还按全局阈值和温度判断，读入后用 legacy_threshold、legacy_temperature 换算到每道题。
     版本 5 以前的配置没有选项动作，读入时一并转换，返回的判断图总是选项动作格式；转换中丢弃的绑定并入警告。
+    没有配置（缺少或为空）时与全新安装一样，用 _conf_schema.json 里的默认问题。
     """
+    if not strict and (value is None or (isinstance(value, str) and not value.strip())):
+        return default_graph(), None
     questions, warning = _load_graph(value, strict=strict)
     if _graph_version(value) != WORKFLOW_VERSION:
         questions = migrate_probability(questions, legacy_threshold, legacy_temperature)
@@ -772,8 +775,6 @@ def _graph_version(value):
 
 
 def _load_graph(value, *, strict=False):
-    if not strict and (value is None or (isinstance(value, str) and not value.strip())):
-        return default_questions(), None
     if isinstance(value, str) and value.strip():
         try:
             decoded = json.loads(value)

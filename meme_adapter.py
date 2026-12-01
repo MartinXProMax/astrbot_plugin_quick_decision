@@ -40,14 +40,6 @@ UNAVAILABLE_HINT = (
     "请在 AstrBot 插件市场安装 anka-afk/astrbot_plugin_meme_manager，"
     "并在其页面管理图库与逐图描述。"
 )
-# 文档中的跨插件 API。它们不能代替精确描述选图，仅用于状态核验。
-DOCUMENTED_STAR_APIS = (
-    "compat_send_message",
-    "compat_prepare_message",
-    "compat_send_prepared_message",
-    "get_pack_status",
-    "install_pack",
-)
 
 
 def content_sha256(data: bytes) -> str:
@@ -116,17 +108,6 @@ def unwrap_star(registered: Any) -> Any:
     return registered
 
 
-def inspect_star_apis(registered: Any) -> list[str]:
-    instance = unwrap_star(registered)
-    if instance is None:
-        return []
-    found: list[str] = []
-    for name in DOCUMENTED_STAR_APIS:
-        if callable(getattr(instance, name, None)):
-            found.append(name)
-    return found
-
-
 def read_star_version(registered: Any) -> str | None:
     instance = unwrap_star(registered)
     if registered is None and instance is None:
@@ -167,7 +148,6 @@ class AdapterStatus:
     data_dir: str | None
     pack_count: int
     candidate_count: int
-    registered_apis: list[str] = field(default_factory=list)
     message: str = ""
     packs: list[dict[str, Any]] = field(default_factory=list)
     # 表情包管理器里与本插件重复的两项设置；未加载或读不到时为 None。
@@ -182,7 +162,6 @@ class AdapterStatus:
             "data_dir_name": MEME_MANAGER_DATA_NAME if self.data_dir else None,
             "pack_count": self.pack_count,
             "candidate_count": self.candidate_count,
-            "registered_apis": list(self.registered_apis),
             "message": self.message,
             "packs": list(self.packs),
             "send_tool_enabled": self.send_tool_enabled,
@@ -440,7 +419,6 @@ class MemeManagerAdapter:
         registered = self.get_registered_star()
         plugin_loaded = registered is not None
         version = read_star_version(registered)
-        apis = inspect_star_apis(registered)
         settings = meme_manager_settings(registered)
         data_dir = self.resolve_data_dir()
         if self.require_plugin and not plugin_loaded:
@@ -451,7 +429,6 @@ class MemeManagerAdapter:
                 data_dir=str(data_dir) if data_dir else None,
                 pack_count=0,
                 candidate_count=0,
-                registered_apis=apis,
                 message=UNAVAILABLE_HINT,
                 **settings,
             )
@@ -463,7 +440,6 @@ class MemeManagerAdapter:
                 data_dir=None,
                 pack_count=0,
                 candidate_count=0,
-                registered_apis=apis,
                 message=UNAVAILABLE_HINT,
                 **settings,
             )
@@ -489,7 +465,6 @@ class MemeManagerAdapter:
             data_dir=str(data_dir),
             pack_count=len(packs),
             candidate_count=len(candidates),
-            registered_apis=apis,
             message="",
             packs=pack_summaries,
             **settings,

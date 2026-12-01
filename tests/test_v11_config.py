@@ -152,7 +152,7 @@ from astrbot_plugin_quick_decision.config_util import (
     parse_decision_questions,
 )
 from astrbot_plugin_quick_decision.decision_engine import build_state
-from engine_helpers import _build_questions, _parse_answers
+from engine_helpers import _build_questions, _parse_answers, legacy_default_graph
 from astrbot_plugin_quick_decision.models import (
     BufferedMessage,
     DecisionQuestion,
@@ -286,8 +286,20 @@ class DecisionConfigTests(unittest.TestCase):
         empty = PluginSettings({"decision_custom_context": "   "})
         self.assertEqual(empty.decision_custom_context, "")
 
+    def test_missing_or_empty_questions_use_the_schema_default(self) -> None:
+        # 与全新安装和「恢复默认问题」相同，包括语音题；旧的全局阈值和温度不作用于它。
+        expected = [q.to_dict() for q in default_graph()]
+        for config in ({}, {"decision_questions": ""}, {"decision_questions": "  "},
+                       {"choice_threshold": 0.7, "choice_temperature": 1}):
+            with self.subTest(config=config):
+                settings = PluginSettings(config)
+                self.assertEqual([q.to_dict() for q in settings.decision_questions], expected)
+                self.assertIsNone(settings.decision_questions_warning)
+
     def test_legacy_temperature_turns_on_sampling_where_it_used_to_apply(self) -> None:
         def sampled(config):
+            # 默认读入版本 7 以前的默认判断图，旧的全局温度只对这类配置生效。
+            config = {"decision_questions": legacy_default_graph(), **config}
             return {q.id for q in PluginSettings(config).decision_questions if q.sample}
 
         self.assertEqual(sampled({}), set())

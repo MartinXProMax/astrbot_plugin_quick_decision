@@ -161,9 +161,8 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         status = self.meme_adapter.status()
         if status.available:
             logger.info(
-                "已对接表情包管理器：version=%s apis=%s packs=%s candidates=%s",
+                "已对接表情包管理器：version=%s packs=%s candidates=%s",
                 status.plugin_version or "未知",
-                ",".join(status.registered_apis) or "无文档API",
                 status.pack_count,
                 status.candidate_count,
             )

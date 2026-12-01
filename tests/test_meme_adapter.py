@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -23,7 +24,7 @@ _install_astrbot_stubs()
 
 
 from astrbot_plugin_quick_decision.config_util import PluginSettings
-from engine_helpers import _build_questions, _parse_answers, build_meme_chain
+from engine_helpers import _build_questions, _parse_answers, build_meme_chain, legacy_default_graph
 from astrbot_plugin_quick_decision.meme_adapter import (
     MemeManagerAdapter,
     UNAVAILABLE_HINT,
@@ -119,12 +120,6 @@ def _make_pack(
 
 class FakeStar:
     version = "5.3.8"
-
-    async def compat_send_message(self, *args, **kwargs):  # noqa: ANN002, ANN003
-        return None
-
-    async def get_pack_status(self, pack_id: str):  # noqa: ARG002
-        return "ready"
 
 
 class FakeContext:
@@ -254,6 +249,28 @@ class MemeAdapterTests(unittest.TestCase):
         with patch.object(module.os, "access", side_effect=lambda p, mode: Path(p).name != "cry.jpg" and real_access(p, mode)):
             self.assertEqual([item["description"] for item in adapter.described_catalog()], ["微笑点头"])
 
+    def test_links_out_of_memes_or_packs_are_never_offered(self) -> None:
+        # 图包可能来自第三方：链到 memes/ 以外的图片、链到 packs/ 以外的图包，都不能被选中发到群里。
+        _make_pack(self.manager_dir, "pack-a", [("smile.png", PNG, "微笑点头"), ("secret.png", JPEG, "本机文件")])
+        _make_pack(self.manager_dir, "pack-b", [("other.png", PNG, "图包外的图")])
+        outside = self.root / "outside"
+        _make_pack(outside, "pack-b", [("other.png", PNG, "图包外的图")])
+        secret = outside / "secret.jpg"
+        secret.write_bytes(JPEG)
+        image = self.manager_dir / "packs/pack-a/memes/imported/secret.png"
+        pack = self.manager_dir / "packs/pack-b"
+        image.unlink()
+        shutil.rmtree(pack)
+        try:
+            image.symlink_to(secret)
+            pack.symlink_to(outside / "packs/pack-b", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前系统不能创建符号链接")
+        adapter = MemeManagerAdapter(data_dir=self.manager_dir, require_plugin=False)
+        for include_undesc in (False, True):
+            names = [item.path.name for item in adapter.list_candidates(include_undesc=include_undesc)]
+            self.assertEqual(names, ["smile.png"], include_undesc)
+
     def test_missing_file_and_updated_description_sync(self) -> None:
         _make_pack(self.manager_dir, "pack-a", [("smile.png", PNG, "微笑点头")])
         adapter = MemeManagerAdapter(data_dir=self.manager_dir, require_plugin=False)
@@ -283,8 +300,6 @@ class MemeAdapterTests(unittest.TestCase):
             context=ctx, data_dir=self.manager_dir, require_plugin=True
         )
         self.assertEqual(adapter.status().plugin_version, "5.3.8")
-        self.assertIn("compat_send_message", adapter.status().registered_apis)
-        self.assertIn("get_pack_status", adapter.status().registered_apis)
         self.assertEqual(len(adapter.described_catalog()), 1)
         ctx._star = None
         self.assertFalse(adapter.status().available)
@@ -330,6 +345,7 @@ class MemeAdapterTests(unittest.TestCase):
     def test_settings_keep_threshold_binary_cooldown_and_direct_send(self) -> None:
         settings = PluginSettings(
             {
+                "decision_questions": legacy_default_graph(),
                 "choice_threshold": 0.7,
                 "cooldown_seconds": 300,
                 "decision_custom_context": "机器人叫小狼",

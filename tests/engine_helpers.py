@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from astrbot_plugin_quick_decision import decision_engine as engine
-from astrbot_plugin_quick_decision.config_util import PluginSettings, default_questions
+from astrbot_plugin_quick_decision.config_util import PluginSettings, default_graph, default_questions
 from astrbot_plugin_quick_decision.decision_tools import meme_chain
 from astrbot_plugin_quick_decision.workflow_actions import migrate_actions
 
@@ -25,17 +25,23 @@ async def evaluate_specs(decision, specs, *, state, provider_id=""):
     return engine._evaluate_answers(specs, dict(answers))
 
 
-def _build_questions(scene, messages, memes, configured=None):
-    """本轮会提出的问题（含按上级候选展开的下级题），按问题 ID 索引。
+def legacy_default_graph():
+    """版本 7 以前的默认判断图：阈值还是各题的「使用插件判断阈值」开关，读入时按旧的全局阈值和温度换算。"""
+    return {"version": 4, "questions": [q.to_dict() for q in default_questions()]}
 
-    configured 可以是旧格式的问题列表，像读入配置时一样先转换成选项动作。
+
+def _build_questions(scene, messages, memes, configured=None):
+    """本轮会提出的问题（含按上级候选展开的下级题和正文生成后的题），按问题 ID 索引。
+
+    configured 默认是插件的默认问题；也可以是旧格式的问题列表，像读入配置时一样先转换成选项动作。
     """
     specs = engine._build_specs(
-        migrate_actions(default_questions() if configured is None else configured)[0],
+        migrate_actions(default_graph() if configured is None else configured)[0],
         scene,
         messages,
         memes,
         PluginSettings({}),
+        stage=None,
     )
     by_id = {s.id: s for s in specs}
     for _ in specs:

@@ -27,7 +27,7 @@ from astrbot_plugin_quick_decision.decision_engine import (
     has_on_match_actions,
     preview_workflow,
 )
-from engine_helpers import _parse_answers, evaluate_specs
+from engine_helpers import _parse_answers, evaluate_specs, legacy_default_graph
 from astrbot_plugin_quick_decision.models import (
     BufferedMessage,
     DecisionQuestion,
@@ -158,9 +158,10 @@ class UnifiedDecisionTests(unittest.IsolatedAsyncioTestCase):
                               "use_meme": DecisionBooleanAnswer(probability=float(picture))}
                     service = SimpleNamespace(ask=AsyncMock(return_value=values))
                     result = await self.ask(service, settings=settings)
+                    # 与上面的判断一致：没有通用 TTS，预览也跳过语音题。
                     preview = preview_workflow(settings, "group_passive", {
                         "action": action, "address_message": "true", "length": "short", "target_message_id": "*",
-                        "meme_id": "*", "use_meme": str(picture).lower()})
+                        "meme_id": "*", "use_meme": str(picture).lower()}, voice_available=False)
                     actual = [list(call.args[0]) for call in service.ask.await_args_list]
                     self.assertEqual(actual, [b["asked"] for b in preview["batches"]])
                     self.assertEqual([b["discarded"] for b in result.batches],
@@ -846,7 +847,7 @@ class OutcomeTests(unittest.TestCase):
                 "meme_id": choice("cat", none=0.1, cat=0.9),
             },
             scene="group_passive",
-            settings=PluginSettings({"choice_threshold": 0.8}),
+            settings=PluginSettings({"choice_threshold": 0.8, "decision_questions": legacy_default_graph()}),
             memes=[{"id": "cat", "description": "微笑"}],
         )
         # 「回复」没到 80%，按默认选项「沉默」作答。

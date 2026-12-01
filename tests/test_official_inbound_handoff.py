@@ -937,7 +937,7 @@ def _make_plugin(tmp: str, *, config=None, conv_mgr=None):
         described_catalog=lambda: [],
         resolve_image=lambda meme_id: None,
         status=lambda: SimpleNamespace(
-            available=False, message="stub", plugin_version="", registered_apis=[], pack_count=0, candidate_count=0
+            available=False, message="stub", plugin_version="", pack_count=0, candidate_count=0
         ),
     )
     return plugin, main_mod
