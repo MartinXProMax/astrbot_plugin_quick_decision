@@ -1,6 +1,20 @@
 # 更新日志
 
-## 未发布
+## v1.9.0
+
+本版本接续 v1.8.0 更新日志已覆盖的 `00b1d18`，记录从 `f012570` 到 `3e42862` 的全部 6 个提交（`00b1d18..3e42862`），包含 1 个 v1.8.0 发布提交、1 个新功能提交和 4 个修复提交。
+
+- 发布 v1.8.0，更新版本号与更新日志（[`f012570`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/f012570750fb34e3b2b7bda7cf55837d6c137675)）
+- 本轮不发言时只拦下官方默认回复，其他插件照常收到消息（[`d3cd3e4`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/d3cd3e4147b1965bb9aacfcafcd78ff369661daf)）
+- 修复全面审查发现的三个问题（[`9ab636d`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/9ab636d06b503f3ac992746454448437f5f1d0c2)）
+- 修复表情包适配器审查发现的三个问题（[`25c365f`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/25c365fa8605d69a402031e8970abc1a71cf25e8)）
+- 没装通用 TTS 时改用 AstrBot 内置 TTS（[`fd1898f`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/fd1898fd01a1bfe4ce6fc86a8bd4d7e3973583d6)）
+- 用 `/tts_bind` 绑了引擎的会话照常判断是否用语音（[`3e42862`](https://github.com/MartinXProMax/astrbot_plugin_quick_decision/commit/3e428624a645871cc221997e814e6cfcb7cff034)）
+
+### 升级须知
+
+- 没装通用 TTS、但在 AstrBot 里打开了「启用 TTS」并选了提供商的，升级后默认问题 `use_voice` 开始提问，由判断决定发语音还是文字，冷场和定时发言也可能转成语音。建议把 AstrBot 的「TTS 触发概率」设为 0，只发文字的回复才能照常分段；不想由判断接管语音，可在「外部插件」里停用通用 TTS 适配。
+- 本轮不发言时，其他插件的关键词、正则和监听处理照常收到这条消息，只有 AstrBot 默认的模型回复被拦下。此前这些消息被整条拦下。
 
 ### 只用 AstrBot 内置 TTS 也能按判断发语音
 
@@ -12,9 +26,23 @@
 
 ### 修复
 
+- 本轮不发言（判断为沉默、跳过、冷却中、判断失败、试运行，或消息已并入别的回合）时不再拦下整条消息，只拦 AstrBot 默认的模型回复。此前本插件以优先级 20 拦下事件，默认优先级的关键词、正则和监听插件收不到大部分群消息；指令不受影响。
+- 在 AstrBot 配置页清空判断问题 JSON 后，改用 `_conf_schema.json` 里的默认问题（含 `use_voice`、`voice_tone`）。此前会退回由最早格式生成的旧问题，没有语音题，还沿用已废弃的全局阈值和温度。
+- 表情包管理器的图库里有读不了的分类文件夹、扫描时被删的文件夹，或以非 UTF-8 编码保存的 `semantic_metadata.json` 时，按没有表情处理、只发文字。此前每轮判断都出错：不插话、不记日志、冷场也不开口，WebUI 状态页和 `/decision status` 也打不开。
+- 以 `_` 或 `-` 开头的图包（如 `_mine`）照常提供表情，与表情包管理器 5.5.1 的规则一致；以点结尾的 ID（包括 `..`）仍然拒绝。此前这些图包被跳过，「外部插件」页显示文件缺失。
 - 通用 TTS 用 `/tts_switch 0` 关了全局默认引擎、只给个别会话 `/tts_bind` 绑引擎时，绑了引擎的会话照常判断是否用语音。此前所有会话都跳过语音题，并提示还没有可用的引擎。
 - 「外部插件」页和启动日志去掉「通用 TTS 合成失败时内置 TTS 会接手」的说法：快速决策处理的回复里不会这样。
 - AstrBot 没开分段回复（默认如此）时，被动回复转成的语音不再被当成别的消息：此前 AstrBot 先把语音从回复里取下来单独发送，快速决策认不出它，这轮回复不记为已回复，不写进会话上下文，正文发送后的表情也不补发。通用 TTS 和内置 TTS 合成的语音都受影响。
+
+### 代码整理
+
+- 删除只用于启动日志「apis=」一项的表情包管理器接口检查（`DOCUMENTED_STAR_APIS`、`inspect_star_apis()`、`AdapterStatus.registered_apis`），以及从未命中的表情包管理器数据目录探测，数据目录直接由 `load_plugin_data_dir()` 算出。
+- 新增测试：图包目录和图片经链接指向图包之外时不会被发送；清空的判断问题配置等于默认问题。
+
+### 兼容性与验证
+
+- 版本更新为 `1.9.0`，继续支持 AstrBot `>=4.29.4,<5` 与 `aiocqhttp`，无需新增 Python 第三方依赖。已保存的判断配置、判断配置页版本 9 与 JSONL 日志格式保持兼容。
+- 本次发布检查运行 361 项 Python 测试和 41 项前端测试，全部通过；前端语法检查和配置 JSON 校验通过。
 
 ## v1.8.0
 
