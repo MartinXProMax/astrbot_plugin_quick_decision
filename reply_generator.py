@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from contextlib import nullcontext
 from copy import copy
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
@@ -25,9 +26,14 @@ except ImportError:
     streaming_response_event = None
 
 try:
+    # AstrBot 4.29 按会话登记正在运行的官方 runner；4.30 改为 Agent runtime，删掉了这张表。
     from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 except ImportError:
-    _ACTIVE_AGENT_RUNNERS = {}
+    _ACTIVE_AGENT_RUNNERS = None
+
+# 读不到 runner 表时（AstrBot 4.30 起），由 on_llm_request 和 on_agent_done 钩子在事件上记下官方 Agent 的起止。
+AGENT_STARTED_KEY = "_qd_agent_started"
+AGENT_DONE_KEY = "_qd_agent_done"
 
 try:
     # 官方主 Agent 在整轮请求（含写回历史）期间持有的会话锁。
@@ -186,16 +192,38 @@ def strip_reply_components(chain: list | None) -> None:
 
 
 def active_event_runner(event):
+    """AstrBot 4.29 正在处理本事件的官方 runner；没有或这个版本不登记 runner 时为 None。"""
+    if _ACTIVE_AGENT_RUNNERS is None:
+        return None
     runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
     if runner is not None and runner.run_context.context.event is event:
         return runner
     return None
 
 
+def tracks_agent_by_hooks() -> bool:
+    """官方不登记 runner（AstrBot 4.30 起），只能靠钩子判断官方 Agent 是否还在运行。"""
+    return _ACTIVE_AGENT_RUNNERS is None
+
+
+def official_agent_running(event) -> bool:
+    """官方 Agent 是否仍在处理本事件。
+
+    AstrBot 4.29 看 runner 表；4.30 起看钩子：on_llm_request 之后、on_agent_done 之前算运行中。
+    """
+    runner = active_event_runner(event)
+    if runner is not None:
+        return not runner.done()
+    if not tracks_agent_by_hooks():
+        return False
+    return bool(event.get_extra(AGENT_STARTED_KEY)) and not event.get_extra(AGENT_DONE_KEY)
+
+
 def official_generation_failed(event) -> bool:
     if event.get_extra("_qd_llm_error") or event.get_extra("_third_party_runner_error"):
         return True
-    # 内置 runner 收到 role=err 时会直接返回普通文字，跳过 on_llm_response。
+    # 内置 runner 收到 role=err 时会直接返回普通文字，跳过 on_llm_response；
+    # AstrBot 4.30 起由 on_agent_done 钩子记下 _qd_llm_error。
     runner = active_event_runner(event)
     return runner is not None and getattr(runner.get_final_llm_resp(), "role", None) == "err"
 
@@ -401,22 +429,31 @@ def _history_as_contexts(history_raw: str | list | None) -> list[dict]:
     return contexts
 
 
+def _accepts_keyword(func, name: str) -> bool:
+    """func 能否接受名为 name 的关键字参数；读不到签名时按能接受处理（沿用旧版调用方式）。"""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 async def resolve_persona(context, umo: str, conversation, platform_name: str = "") -> tuple[str, list[dict]]:
     """按官方主 Agent 的规则取本会话生效的人格提示词和预设对话。
 
-    依次看会话管理里强制指定的人格、对话自己的人格（``[%None]`` 表示已取消人格）和配置的默认人格，
-    与 AstrBot 4.29.4 ``PersonaManager.resolve_selected_persona`` 一致。预设对话只取角色和正文，
-    不带框架的 ``_no_save`` 标记。
+    直接调用官方 ``PersonaManager.resolve_selected_persona``：AstrBot 4.29 依次看会话管理里强制指定的人格、
+    对话自己的人格（``[%None]`` 表示已取消人格）和配置的默认人格，需要传入对话的人格并返回四项；
+    4.30 起人格只由会话生效的配置决定，不再接受对话人格，返回三项。两种签名都取第二项为人格。
+    预设对话只取角色和正文，不带框架的 ``_no_save`` 标记。
     """
     resolver = getattr(getattr(context, "persona_manager", None), "resolve_selected_persona", None)
     if not callable(resolver):
         return "", []
+    kwargs: dict[str, Any] = {"umo": umo, "platform_name": platform_name}
+    if _accepts_keyword(resolver, "conversation_persona_id"):
+        kwargs["conversation_persona_id"] = getattr(conversation, "persona_id", None) if conversation else None
     try:
-        _, persona, _, _ = await resolver(
-            umo=umo,
-            conversation_persona_id=getattr(conversation, "persona_id", None) if conversation else None,
-            platform_name=platform_name,
-        )
+        persona = (await resolver(**kwargs))[1]
     except Exception:  # noqa: BLE001
         logger.warning("无法读取本会话人格，本轮主动发言不带人格：%s", umo, exc_info=True)
         return "", []
@@ -431,26 +468,43 @@ async def resolve_persona(context, umo: str, conversation, platform_name: str = 
 
 
 def _group_chat_context(context):
-    """内置「群聊上下文感知」的实例。依赖 4.29.4 内部属性，找不到时为 None。"""
+    """内置「群聊上下文感知」的实例。依赖 4.29.4～4.30 的内部属性，找不到时为 None。"""
     if _format_group_history_block is None:
         return None
     for star in getattr(context, "get_all_stars", list)() or []:
         gcc = getattr(getattr(star, "star_cls", None), "group_chat_context", None)
-        if all(hasattr(gcc, name) for name in ("raw_records", "_record_ids", "_get_lock")):
+        if all(hasattr(gcc, name) for name in ("raw_records", "_record_ids")):
             return gcc
     return None
 
 
+def _group_context_lock(gcc, umo: str):
+    """AstrBot 4.29 读写暂存群聊要持有按会话的锁；4.30 起官方读写之间不再让出事件循环，也就没有这把锁。
+
+    没有锁时，调用方同样不能在读写之间 await。
+    """
+    get_lock = getattr(gcc, "_get_lock", None)
+    return get_lock(umo) if callable(get_lock) else _NullAsyncLock()
+
+
+class _NullAsyncLock:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
 async def _peek_group_context(gcc, umo: str) -> tuple[list[str], list[str]]:
     """读取官方暂存、尚未注入的群聊（上次回复之后的消息）及其记录 id，不清除。"""
-    async with gcc._get_lock(umo):
+    async with _group_context_lock(gcc, umo):
         return list(gcc.raw_records.get(umo, ())), list(gcc._record_ids.get(umo, ()))
 
 
 async def _drop_group_context(gcc, umo: str, record_ids: list[str]) -> None:
     """清掉已随本轮发言写进历史的群聊记录；生成期间新到的记录留给下一次请求注入。"""
     taken = set(record_ids)
-    async with gcc._get_lock(umo):
+    async with _group_context_lock(gcc, umo):
         records, ids = gcc.raw_records.get(umo), gcc._record_ids.get(umo)
         if not records or ids is None or len(records) != len(ids):
             return

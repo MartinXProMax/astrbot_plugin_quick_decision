@@ -110,7 +110,11 @@ def toned_engine(engine, tone: str):
 
 
 def _session_service_manager():
-    """AstrBot 的会话服务开关（与通用 TTS 的读法相同）；新版没有这个模块时返回 None。"""
+    """AstrBot 4.29 的会话服务开关（与通用 TTS 的读法相同）；没有这个模块时返回 None。
+
+    AstrBot 4.30 删掉了这个模块，会话 TTS 开关并入会话配置覆盖项 ``provider_tts_settings.enable``，
+    按会话读取的 ``get_config(umo)`` 已经带上它。
+    """
     try:
         from astrbot.core.star.session_llm_manager import SessionServiceManager
     except Exception:  # noqa: BLE001

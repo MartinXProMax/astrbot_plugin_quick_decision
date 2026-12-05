@@ -83,7 +83,11 @@ def matches_provider_wake_prefix(event, prefix: str) -> bool:
 
 
 async def _session_llm_enabled(event) -> bool:
-    """AstrBot 4.29 的会话 LLM 开关；新版没有这个模块或读取失败时按开启处理。"""
+    """AstrBot 4.29 的会话 LLM 开关；没有这个模块或读取失败时按开启处理。
+
+    AstrBot 4.30 删掉了这个模块，会话开关并入会话配置覆盖项 ``provider_settings.enable``，
+    升级时自动迁移；``official_skip_reason`` 读的是 ``get_config(umo)``，已经带上它。
+    """
     try:
         from astrbot.core.star.session_llm_manager import SessionServiceManager
     except Exception:  # noqa: BLE001
@@ -181,18 +185,32 @@ def split_batch_for_group_context(
     return list(batch), ""
 
 
+def _official_request_collector():
+    """官方收集默认请求附件的函数和它要的配置类；都找不到时为 (None, None)。
+
+    AstrBot 4.29 在 ``astrbot.core.astr_main_agent``；4.30 拆进 ``astr_agent_runtime.main_agent``，
+    第三个参数改成只读取输入设置的协议，``MainAgentBuildConfig`` 仍满足它。
+    """
+    try:
+        from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
+        from astrbot.core.astr_agent_runtime.main_agent.request import collect_initial_request
+    except ImportError:
+        try:
+            from astrbot.core.astr_main_agent import MainAgentBuildConfig, collect_initial_request
+        except ImportError:
+            return None, None
+    return MainAgentBuildConfig, collect_initial_request
+
+
 async def collect_official_inputs(context, config, events, *, owner) -> tuple[list[str], list[str], list]:
     """按官方默认 Agent 的规则收集这些消息的附件，返回（图片，语音，附加文本块）。
 
-    AstrBot 4.29.4 只给默认请求收附件（collect_initial_request）：文件、视频和语音的标注，引用消息里的图片、
+    AstrBot 4.29.4 起只给默认请求收附件（collect_initial_request）：文件、视频和语音的标注，引用消息里的图片、
     语音、文件、视频，以及取不到时的「不可用」标注；插件提交的 request_llm 直接跳过这一步。这里借它逐条收集，
     它顺手挂到事件上的请求收完即清掉。内部接口不可用或某条收集失败时，那条只带图片和语音。
     owner 是请求挂载的事件：其余几条先于它结束，名下的临时文件会被删掉，请求要用的转到 owner 名下。
     """
-    try:
-        from astrbot.core.astr_main_agent import MainAgentBuildConfig, collect_initial_request
-    except ImportError:
-        collect_initial_request = None
+    MainAgentBuildConfig, collect_initial_request = _official_request_collector()
     if collect_initial_request is not None:
         settings = (config.get("provider_settings") or {}) if config is not None else {}
         # LLM 唤醒前缀留空：插件已决定回复，不再要求它（缺前缀时官方会整条放弃）。

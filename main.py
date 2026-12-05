@@ -59,6 +59,8 @@ from .official_handoff import (
 from .official_segment import platform_name_from_event
 from .plugin_paths import load_plugin_data_dir
 from .reply_generator import (
+    AGENT_DONE_KEY,
+    AGENT_STARTED_KEY,
     _is_reply_component,
     active_event_runner,
     after_official_text_sent,
@@ -66,6 +68,7 @@ from .reply_generator import (
     chain_text,
     generate_text,
     install_group_quote_guard,
+    official_agent_running,
     official_generation_failed,
     official_text_was_sent,
     prepare_official_result_chain,
@@ -88,6 +91,8 @@ VOICE_TONE_WAIT_SECONDS = 15
 PIPELINE_GRACE_SECONDS = 180
 # 官方 Agent 一直显示在运行时，占用会话的上限。
 PIPELINE_MAX_SECONDS = 1800
+# AstrBot 4.30 起官方 Agent 退出后，最终正文仍未送达时最多再等这么久，按最近一次回执收尾。
+DEFERRED_RECEIPT_SECONDS = 15
 
 
 def _log_text(value: str, limit: int = LOG_TEXT_LIMIT) -> str:
@@ -742,8 +747,7 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             if decision is None:
                 continue
             try:
-                runner = active_event_runner(runtime.pipeline_event) if runtime.pipeline_event is not None else None
-                if runner is not None and not runner.done():
+                if runtime.pipeline_event is not None and official_agent_running(runtime.pipeline_event):
                     runtime.pipeline_active_at = now
             except Exception:  # noqa: BLE001
                 logger.debug("无法读取官方 Agent 状态：%s", runtime.profile.umo, exc_info=True)
@@ -891,6 +895,8 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if decision is None:
             return
         self._touch_pipeline(event, decision)
+        event.set_extra(AGENT_STARTED_KEY, True)
+        event.set_extra(AGENT_DONE_KEY, False)
         if self.settings.dry_run:
             event.stop_event()
             await self._cancel_official_round(event, decision, "已切换到试运行")
@@ -959,6 +965,38 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             prior = event.get_extra("_qd_intermediate_receipt")
             if prior and prior[0] == resp.completion_text:
                 await self._finish_official_send(event, stream_text=prior[0], complete=prior[1])
+
+    @filter.on_agent_done()
+    async def on_agent_done(self, event: AstrMessageEvent, run_context, resp):
+        """官方 Agent 退出（含出错和取消）。AstrBot 4.30 起靠它判断生成失败和本轮何时结束。"""
+        decision = self._pipeline_decision(event)
+        if decision is None:
+            return
+        self._touch_pipeline(event, decision)
+        event.set_extra(AGENT_DONE_KEY, True)
+        failed = getattr(resp, "role", None) == "err" or getattr(run_context, "run_end_reason", None) == "error"
+        if failed:
+            event.set_extra("_qd_llm_error", True)
+        prior = event.get_extra("_qd_deferred_receipt")
+        if not prior or failed:
+            # 出错时官方随后会发一条错误提示，那次发送按失败收尾。
+            return
+        final = (getattr(resp, "completion_text", None) or "").strip()
+        if not final or (prior[0] or "").strip() == final:
+            # 正文先于 Agent 退出送达（或最后一步没有文字），当时只记下回执，这里收尾。
+            event.set_extra("_qd_deferred_receipt", None)
+            await self._finish_official_send(event, stream_text=prior[0], complete=prior[1])
+            return
+        # 先送达的是工具调用前的中间文字，最终正文还在路上，送达时按常规收尾。
+        # 最终正文迟迟不到（例如被别的插件改写后对不上）时，按最近一次回执收尾，不让会话等到超时。
+        self._spawn(self._post_tasks, self._finish_deferred_receipt(event, prior))
+
+    async def _finish_deferred_receipt(self, event, prior):
+        await asyncio.sleep(DEFERRED_RECEIPT_SECONDS)
+        if event.get_extra("_qd_deferred_receipt") is not prior:
+            return
+        event.set_extra("_qd_deferred_receipt", None)
+        await self._finish_official_send(event, stream_text=prior[0], complete=prior[1])
 
     @filter.on_using_llm_tool()
     async def on_using_llm_tool(self, event, tool, tool_args):
@@ -1054,6 +1092,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                     event.set_extra("_qd_intermediate_receipt", (event.get_extra("_qd_undecorated_text"),
                                     decision.text_sent is not False and official_text_was_sent(event)))
                 return
+            if runner is None and official_agent_running(event):
+                # AstrBot 4.30 起官方 Agent 在后台运行，工具调用前的中间文字和最终正文都可能在它退出前送达。
+                # 先记下最近一次回执，由 on_agent_done 核对是否为最终正文。
+                event.set_extra("_qd_deferred_receipt", (event.get_extra("_qd_undecorated_text"),
+                                decision.text_sent is not False and official_text_was_sent(event)))
+                return
+            event.set_extra("_qd_deferred_receipt", None)
         if isinstance(decision, DecisionResult) and stream_text is None and official_generation_failed(event):
             stream_text, complete = "", False
         runtime = self.sessions.get(event.unified_msg_origin)

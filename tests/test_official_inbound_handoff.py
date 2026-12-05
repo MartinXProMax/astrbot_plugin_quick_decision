@@ -82,6 +82,7 @@ def _install_main_stubs() -> None:
         on_llm_request = _deco
         on_llm_response = _deco
         on_using_llm_tool = _deco
+        on_agent_done = _deco
         on_decorating_result = _deco
         after_message_sent = _deco
         on_astrbot_loaded = _deco
@@ -627,13 +628,17 @@ class DirectSendGuardTests(unittest.IsolatedAsyncioTestCase):
             return "<ctx>" + "\n".join(records) + "</ctx>"
 
         pending = [("[Alice/12:00:01]: 午饭吃啥", "r1"), ("[Bob/12:00:02]: 随便", "r2")]
-        for enabled, switched in ((True, False), (False, False), (True, True)):
-            with self.subTest(group_context=enabled, switched=switched), \
+        # AstrBot 4.29 读写暂存群聊要拿按会话的锁；4.30 删掉了这把锁，暂存群聊照样要接管。
+        cases = [(enabled, switched, locked) for locked in (True, False)
+                 for enabled, switched in ((True, False), (False, False), (True, True))]
+        for enabled, switched, locked in cases:
+            with self.subTest(group_context=enabled, switched=switched, locked=locked), \
                     patch.object(reply_generator, "_format_group_history_block", block):
                 mgr = FakeConvMgr()
                 gcc = SimpleNamespace(raw_records={"room": deque(r for r, _ in pending)},
-                                      _record_ids={"room": deque(i for _, i in pending)},
-                                      _get_lock=lambda umo: asyncio.Lock())
+                                      _record_ids={"room": deque(i for _, i in pending)})
+                if locked:
+                    gcc._get_lock = lambda umo: asyncio.Lock()
 
                 async def generate(**_kwargs):
                     # 生成期间又到了一条群聊，它在发言之后，要留给下一次官方请求注入。
@@ -694,11 +699,20 @@ class DirectSendGuardTests(unittest.IsolatedAsyncioTestCase):
              [{"role": "user", "content": "你是谁"}, {"role": "assistant", "content": "喵"}]),
             ("已用 [%None] 取消人格", None, None, []),
         )
-        for label, selected, system_prompt, dialogs in cases:
-            with self.subTest(label):
+        for (label, selected, system_prompt, dialogs), version in [(c, v) for v in ("4.29", "4.30") for c in cases]:
+            with self.subTest(label, version=version):
                 conversation = FakeConversation(history=json.dumps(history))
                 conversation.persona_id = "[%None]" if selected is None else "cat"
                 resolver = AsyncMock(return_value=(conversation.persona_id, selected, None, False))
+                if version == "4.30":
+                    # 4.30 起人格只看会话配置：不接受对话人格，返回（人格 ID，人格，是否用 WebChat 默认人格）三项。
+                    calls = []
+
+                    async def resolve_selected_persona(*, umo, platform_name, _selected=selected):
+                        calls.append({"umo": umo, "platform_name": platform_name})
+                        return ("cat" if _selected else None), _selected, False
+
+                    resolver = resolve_selected_persona
                 context = SimpleNamespace(
                     conversation_manager=FakeConvMgr(conversation),
                     persona_manager=SimpleNamespace(
@@ -711,8 +725,11 @@ class DirectSendGuardTests(unittest.IsolatedAsyncioTestCase):
                 )
                 decision = DecisionResult(action="proactive", scene="group_proactive")
                 await generate_text(context, umo="room", decision=decision, platform_name="aiocqhttp")
-                resolver.assert_awaited_once_with(
-                    umo="room", conversation_persona_id=conversation.persona_id, platform_name="aiocqhttp")
+                if version == "4.30":
+                    self.assertEqual(calls, [{"umo": "room", "platform_name": "aiocqhttp"}])
+                else:
+                    resolver.assert_awaited_once_with(
+                        umo="room", conversation_persona_id=conversation.persona_id, platform_name="aiocqhttp")
                 kwargs = context.llm_generate.await_args.kwargs
                 self.assertEqual(kwargs["system_prompt"], system_prompt)
                 self.assertEqual(kwargs["contexts"], [*dialogs, *history])
@@ -1419,7 +1436,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(third.is_stopped())
         self.assertEqual(self.decision_calls, 2)
 
-    def _fake_collector(self, collected, failing=(), audio=None):
+    def _fake_collector(self, collected, failing=(), audio=None, layout="4.29"):
         """按官方规则收附件的内部函数：记下收了哪几条，每条给一张图、一条文件标注和 audio 里给它的语音。"""
         async def collect(event, _context, cfg, **_kwargs):
             mid = event.message_obj.message_id
@@ -1430,38 +1447,49 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(image_urls=[f"/tmp/{mid}.jpg"], audio_urls=list((audio or {}).get(mid, [])),
                                    extra_user_content_parts=[TextPart(text=f"[File Attachment: {mid}]")]), None
 
-        module = types.ModuleType("astrbot.core.astr_main_agent")
-        module.collect_initial_request = collect
-        module.MainAgentBuildConfig = lambda **kw: SimpleNamespace(provider_wake_prefix="", **kw)
-        return patch.dict(sys.modules, {"astrbot.core.astr_main_agent": module})
+        config_cls = lambda **kw: SimpleNamespace(provider_wake_prefix="", **kw)  # noqa: E731
+        if layout == "4.29":
+            module = types.ModuleType("astrbot.core.astr_main_agent")
+            module.collect_initial_request = collect
+            module.MainAgentBuildConfig = config_cls
+            return patch.dict(sys.modules, {"astrbot.core.astr_main_agent": module})
+        # AstrBot 4.30 拆进 astr_agent_runtime.main_agent，旧模块不存在。
+        base = "astrbot.core.astr_agent_runtime"
+        modules = {name: types.ModuleType(name) for name in (base, f"{base}.main_agent", f"{base}.main_agent.config",
+                                                              f"{base}.main_agent.request")}
+        modules[f"{base}.main_agent.config"].MainAgentBuildConfig = config_cls
+        modules[f"{base}.main_agent.request"].collect_initial_request = collect
+        return patch.dict(sys.modules, modules)
 
     async def test_request_path_collects_attachments_of_every_prompt_message(self) -> None:
         # 插件提交的请求官方不收附件；按官方规则逐条收，合并时连同并进来的消息，用户标识也换成提示词里的发送者。
-        self.plugin.config["debounce_seconds"] = 0.05
-        config = {"provider_settings": {"identifier": True}}
-        self.plugin.context.get_config = lambda umo: config
-        collected: list = []
-        umo = "aiocqhttp:GroupMessage:attachments"
-        first = FakeEvent(umo=umo, text="看这个", message_id="a", sender="u1", sender_name="甲")
-        second = FakeEvent(umo=umo, text="图在这", message_id="b", sender="u2", sender_name="乙")
-        with self._fake_collector(collected):
-            first_task = asyncio.create_task(self.plugin.on_chat_message(first))
-            await asyncio.sleep(0)
-            self.assertIsNone(await self.plugin.on_chat_message(second))
-            req = await first_task
-        self.assertEqual(req.prompt, "甲: 看这个\n乙: 图在这")
-        self.assertEqual(collected, [("a", config["provider_settings"], ""), ("b", config["provider_settings"], "")])
-        self.assertEqual(req.image_urls, ["/tmp/a.jpg", "/tmp/b.jpg"])
-        self.assertEqual([p.text for p in req.extra_user_content_parts], ["[File Attachment: a]", "[File Attachment: b]"])
-        # 收附件时挂上的请求要清掉，不能让 AstrBot 当作别的处理器已请求过模型。
-        self.assertIsNone(first.get_extra("provider_request"))
-        self.assertIsNone(second.get_extra("provider_request"))
-        self.assertEqual(self.plugin.sessions.get(umo).events, {})
+        for layout in ("4.29", "4.30"):
+            with self.subTest(layout=layout):
+                self.plugin.config["debounce_seconds"] = 0.05
+                config = {"provider_settings": {"identifier": True}}
+                self.plugin.context.get_config = lambda umo: config
+                collected: list = []
+                umo = f"aiocqhttp:GroupMessage:attachments-{layout}"
+                first = FakeEvent(umo=umo, text="看这个", message_id="a", sender="u1", sender_name="甲")
+                second = FakeEvent(umo=umo, text="图在这", message_id="b", sender="u2", sender_name="乙")
+                with self._fake_collector(collected, layout=layout):
+                    first_task = asyncio.create_task(self.plugin.on_chat_message(first))
+                    await asyncio.sleep(0)
+                    self.assertIsNone(await self.plugin.on_chat_message(second))
+                    req = await first_task
+                self.assertEqual(req.prompt, "甲: 看这个\n乙: 图在这")
+                self.assertEqual(collected, [("a", config["provider_settings"], ""), ("b", config["provider_settings"], "")])
+                self.assertEqual(req.image_urls, ["/tmp/a.jpg", "/tmp/b.jpg"])
+                self.assertEqual([p.text for p in req.extra_user_content_parts], ["[File Attachment: a]", "[File Attachment: b]"])
+                # 收附件时挂上的请求要清掉，不能让 AstrBot 当作别的处理器已请求过模型。
+                self.assertIsNone(first.get_extra("provider_request"))
+                self.assertIsNone(second.get_extra("provider_request"))
+                self.assertEqual(self.plugin.sessions.get(umo).events, {})
 
-        reminder = TextPart(text="<system_reminder>User ID: u1, Nickname: 甲</system_reminder>")
-        await self.plugin.on_llm_request(first, ProviderRequest(extra_user_content_parts=[reminder]))
-        self.assertEqual(reminder.text, "<system_reminder>User ID: u1, Nickname: 甲\nUser ID: u2, Nickname: 乙</system_reminder>")
-        release_official_pipeline(self.plugin.sessions.get(umo))
+                reminder = TextPart(text="<system_reminder>User ID: u1, Nickname: 甲</system_reminder>")
+                await self.plugin.on_llm_request(first, ProviderRequest(extra_user_content_parts=[reminder]))
+                self.assertEqual(reminder.text, "<system_reminder>User ID: u1, Nickname: 甲\nUser ID: u2, Nickname: 乙</system_reminder>")
+                release_official_pipeline(self.plugin.sessions.get(umo))
 
     async def test_attachment_only_message_is_not_cancelled(self) -> None:
         # 只发了文件、视频或引用：官方能处理，不能因为没有正文就取消；内部函数缺失时仍只认图片和语音。
@@ -1614,7 +1642,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
         decision = runtime.pending_pipeline
         started = runtime.pipeline_started_at
         runner = SimpleNamespace(done=lambda: False)
-        with patch.object(self.main_mod, "active_event_runner", lambda ev: runner if ev is event else None):
+        with patch.object(self.main_mod, "official_agent_running", lambda ev: ev is event and not runner.done()):
             later = started + self.main_mod.PIPELINE_GRACE_SECONDS * 2
             await self.plugin._release_stale_pipelines(now=later)
             self.assertIs(runtime.pending_pipeline, decision)
@@ -2224,7 +2252,7 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
             self.main_mod.ask_decision = AsyncMock(return_value=decision)
             send = self.plugin.context.send_message = AsyncMock(return_value=True)
             with (self.subTest(requery_sent_first=requery_sent_first),
-                  patch.dict(replies._ACTIVE_AGENT_RUNNERS, {event.unified_msg_origin: runner}),
+                  patch.object(replies, "_ACTIVE_AGENT_RUNNERS", {event.unified_msg_origin: runner}),
                   patch.object(self.main_mod, "evaluate_post_reply", new_callable=AsyncMock, return_value={}) as judge,
                   patch("astrbot_plugin_quick_decision.decision_tools.meme_chain", return_value=SimpleNamespace(chain=["cat"]))):
                 await self.plugin.on_chat_message(event)
@@ -2252,6 +2280,104 @@ class PluginHandoffTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(event.get_extra("quick_decision"))
                 send.assert_awaited_once()
                 self.assertEqual(judge.await_args.args[2], "最终正文")
+
+    def _agent_round_430(self, event, decision):
+        """AstrBot 4.30 起官方 Agent 在后台运行，插件读不到 runner，只能靠钩子判断它何时结束。"""
+        from astrbot_plugin_quick_decision import reply_generator as replies
+
+        async def deliver(text):
+            part = self.main_mod.Plain(text)
+            event.set_result(SimpleNamespace(chain=[part], is_llm_result=lambda: True))
+            await self.plugin.on_decorating_result(event)
+            await event.send(SimpleNamespace(chain=[part]))
+            await self.plugin.after_message_sent(event)
+            event.set_result(None)
+
+        self.main_mod.ask_decision = AsyncMock(return_value=decision)
+        return deliver, patch.object(replies, "_ACTIVE_AGENT_RUNNERS", None)
+
+    async def test_agent_430_finishes_round_on_final_text_whichever_arrives_first(self):
+        # 工具调用前的中间文字不能当作最终正文；最终正文先送达还是 Agent 先退出都只收尾一次。
+        for done_first in (False, True):
+            event = FakeEvent(umo=f"room-430-{done_first}", text="hi", at_or_wake=True)
+            decision = DecisionResult(action="reply", use_meme=True, meme_id="cat", post_plan=object())
+            deliver, mode = self._agent_round_430(event, decision)
+            send = self.plugin.context.send_message = AsyncMock(return_value=True)
+            final = SimpleNamespace(role="assistant", is_chunk=False, tools_call_name=[], completion_text="最终正文")
+            with (self.subTest(done_first=done_first), mode,
+                  patch.object(self.main_mod, "DEFERRED_RECEIPT_SECONDS", 0.01),
+                  patch.object(self.main_mod, "evaluate_post_reply", new_callable=AsyncMock, return_value={}) as judge,
+                  patch("astrbot_plugin_quick_decision.decision_tools.meme_chain", return_value=SimpleNamespace(chain=["cat"]))):
+                await self.plugin.on_chat_message(event)
+                await self.plugin.on_llm_request(event, ProviderRequest(extra_user_content_parts=[]))
+                await deliver("查询中")
+                await self.plugin.on_using_llm_tool(event, None, {})
+                self.assertIs(event.get_extra("quick_decision"), decision)
+                await self.plugin.on_llm_response(event, final)
+                if done_first:
+                    await self.plugin.on_agent_done(event, SimpleNamespace(run_end_reason="completed"), final)
+                    self.assertIs(event.get_extra("quick_decision"), decision)
+                    await deliver("最终正文")
+                else:
+                    await deliver("最终正文")
+                    self.assertIs(event.get_extra("quick_decision"), decision)
+                    send.assert_not_awaited()
+                    await self.plugin.on_agent_done(event, SimpleNamespace(run_end_reason="completed"), final)
+                await asyncio.gather(*self.plugin._post_tasks)
+                self.assertIsNone(event.get_extra("quick_decision"))
+                self.assertFalse(is_official_pipeline_busy(self.plugin.sessions.get(event.unified_msg_origin)))
+                send.assert_awaited_once()
+                self.assertEqual(judge.await_args.args[2], "最终正文")
+
+    async def test_agent_430_error_notice_never_counts_as_a_successful_reply(self):
+        # 4.30 的内置 runner 出错时不调用 on_llm_response，只在 on_agent_done 里带出 role=err，随后发一条错误提示。
+        event = FakeEvent(umo="aiocqhttp:GroupMessage:430-err", text="hi", at_or_wake=True)
+        decision = DecisionResult(action="reply", use_meme=True, meme_id="cat")
+        deliver, mode = self._agent_round_430(event, decision)
+        self.plugin.context.send_message = AsyncMock(return_value=True)
+        with mode:
+            await self.plugin.on_chat_message(event)
+            await self.plugin.on_llm_request(event, ProviderRequest(extra_user_content_parts=[]))
+            await deliver("查询中")
+            await self.plugin.on_agent_done(event, SimpleNamespace(run_end_reason="error"),
+                                            SimpleNamespace(role="err", completion_text="boom"))
+            await deliver("Error occurred during AI execution.")
+        self.assertTrue(event.get_extra("_qd_llm_error"))
+        self.assertFalse(is_official_pipeline_busy(self.plugin.sessions.get(event.unified_msg_origin)))
+        self.assertEqual(decision.tool_calls["send_meme"].status, "skipped")
+        self.plugin.context.send_message.assert_not_awaited()
+
+    async def test_agent_430_settles_on_last_receipt_when_final_text_never_arrives(self):
+        event = FakeEvent(umo="room-430-lost", text="hi", at_or_wake=True)
+        decision = DecisionResult(action="reply")
+        deliver, mode = self._agent_round_430(event, decision)
+        final = SimpleNamespace(role="assistant", completion_text="被别的插件改写后的正文")
+        with mode, patch.object(self.main_mod, "DEFERRED_RECEIPT_SECONDS", 0.01):
+            await self.plugin.on_chat_message(event)
+            await self.plugin.on_llm_request(event, ProviderRequest(extra_user_content_parts=[]))
+            await deliver("原始正文")
+            await self.plugin.on_agent_done(event, SimpleNamespace(run_end_reason="completed"), final)
+            self.assertIs(event.get_extra("quick_decision"), decision)
+            await asyncio.gather(*self.plugin._post_tasks)
+        self.assertIsNone(event.get_extra("quick_decision"))
+        self.assertFalse(is_official_pipeline_busy(self.plugin.sessions.get(event.unified_msg_origin)))
+
+    async def test_agent_430_running_agent_keeps_pipeline_alive(self):
+        event = FakeEvent(umo="aiocqhttp:FriendMessage:430-slow", text="查一下", is_private=True,
+                          at_or_wake=True, message_id="s1", timestamp=10)
+        _, mode = self._agent_round_430(event, DecisionResult(action="reply"))
+        with mode:
+            await self.plugin.on_chat_message(event)
+            runtime = self.plugin.sessions.get(event.unified_msg_origin)
+            decision = runtime.pending_pipeline
+            await self.plugin.on_llm_request(event, ProviderRequest(extra_user_content_parts=[]))
+            grace = self.main_mod.PIPELINE_GRACE_SECONDS
+            later = runtime.pipeline_started_at + grace * 2
+            await self.plugin._release_stale_pipelines(now=later)
+            self.assertIs(runtime.pending_pipeline, decision)
+            await self.plugin.on_agent_done(event, SimpleNamespace(run_end_reason="completed"), None)
+            await self.plugin._release_stale_pipelines(now=later + grace + 1)
+        self.assertIsNone(runtime.pending_pipeline)
 
     async def test_partial_nonstream_reply_skips_after_send_tools(self):
         for private in (True, False):
