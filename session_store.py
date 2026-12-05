@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,12 @@ from .models import BufferedMessage, DecisionResult, SessionProfile
 # 合并这段时间内的日志变更再整份写盘；每条消息都会改日志，间隔太短会持续重写整个文件。
 # 卸载时立即写入，进程被强杀时最多丢这么久的日志。
 LOG_FLUSH_DELAY = 30.0
+# 会话状态快照：重启后恢复冷场计时、主动发言次数和判断用的聊天缓冲。超过这么久没有动静的会话不恢复。
+SESSION_STATE_FILE = "session_state.json"
+SESSION_STATE_VERSION = 1
+SESSION_STATE_MAX_AGE = 86400
+_MESSAGE_FIELDS = {f.name for f in fields(BufferedMessage)} - {"seq", "group_context_record_id"}
+_PROFILE_FIELDS = {f.name for f in fields(SessionProfile)}
 
 
 def _skip_key(row: dict) -> tuple | None:
@@ -196,6 +203,88 @@ class SessionStore:
         if not runtime or not runtime.last_user_ts:
             return True
         return runtime.silence_evaluated_at_user_ts == runtime.last_user_ts
+
+    # --- 会话状态快照 ---
+
+    @property
+    def state_path(self) -> Path:
+        return self.data_dir / SESSION_STATE_FILE
+
+    def export_state(self, max_age: int = SESSION_STATE_MAX_AGE) -> dict:
+        """可写盘的会话状态：冷场与主动发言计时、会话名和判断用的聊天缓冲。不含进行中的回合。"""
+        cutoff = time.time() - max_age
+        sessions = []
+        for runtime in list(self._sessions.values()):
+            if not runtime.last_user_ts or runtime.last_activity < cutoff:
+                continue
+            messages = []
+            for message in runtime.messages:
+                item = asdict(message)
+                item.pop("seq", None)
+                item.pop("group_context_record_id", None)
+                messages.append(item)
+            sessions.append({
+                "profile": asdict(runtime.profile),
+                "display_name": runtime.display_name,
+                "last_user_ts": runtime.last_user_ts,
+                "last_bot_ts": runtime.last_bot_ts,
+                "silence_evaluated_at_user_ts": runtime.silence_evaluated_at_user_ts,
+                "proactive_times": list(runtime.proactive_times),
+                "messages": messages,
+            })
+        return {"version": SESSION_STATE_VERSION, "saved_at": time.time(), "sessions": sessions}
+
+    def save_state(self) -> None:
+        """整份写入会话状态快照；先写临时文件再替换，中途被杀也不会留下半个文件。"""
+        data = json.dumps(self.export_state(), ensure_ascii=False)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_name(SESSION_STATE_FILE + ".tmp")
+        tmp.write_text(data, encoding="utf-8")
+        os.replace(tmp, self.state_path)
+
+    def load_state(self, max_age: int = SESSION_STATE_MAX_AGE) -> int:
+        """读回快照里一天内有动静的会话，返回恢复的会话数。已有的会话（本次启动后收到过消息）不覆盖。
+
+        恢复的消息都视为已判断过；冷场是否已评估、每小时次数照旧，重启不会让同一段冷场再开口一次。
+        """
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError) as exc:
+            logger.warning("无法读取会话状态快照，本次不恢复：%s", exc)
+            return 0
+        if not isinstance(raw, dict) or raw.get("version") != SESSION_STATE_VERSION:
+            return 0
+        cutoff = time.time() - max_age
+        restored = 0
+        for item in raw.get("sessions") or []:
+            try:
+                profile = SessionProfile(**{k: v for k, v in item["profile"].items() if k in _PROFILE_FIELDS})
+                if profile.umo in self._sessions:
+                    continue
+                last_user_ts = float(item.get("last_user_ts") or 0)
+                last_bot_ts = float(item.get("last_bot_ts") or 0)
+                if not last_user_ts or max(last_user_ts, last_bot_ts) < cutoff:
+                    continue
+                runtime = SessionRuntime(profile=profile)
+                for data in item.get("messages") or []:
+                    message = BufferedMessage(**{k: v for k, v in data.items() if k in _MESSAGE_FIELDS})
+                    runtime.seq += 1
+                    message.seq = runtime.seq
+                    runtime.messages.append(message)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                logger.warning("会话状态快照中有一条记录无法读取，已跳过：%s", exc)
+                continue
+            runtime.consumed_seq = runtime.seq
+            runtime.last_user_ts = last_user_ts
+            runtime.last_bot_ts = last_bot_ts
+            runtime.silence_evaluated_at_user_ts = float(item.get("silence_evaluated_at_user_ts") or 0)
+            runtime.proactive_times = deque(sorted(float(t) for t in item.get("proactive_times") or []))
+            runtime.display_name = str(item.get("display_name") or "")
+            self._sessions[profile.umo] = runtime
+            restored += 1
+        return restored
 
     # --- 决策日志 ---
 

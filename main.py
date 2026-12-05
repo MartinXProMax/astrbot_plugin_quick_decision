@@ -94,6 +94,8 @@ PIPELINE_GRACE_SECONDS = 180
 PIPELINE_MAX_SECONDS = 1800
 # AstrBot 4.30 起官方 Agent 退出后，最终正文仍未送达时最多再等这么久，按最近一次回执收尾。
 DEFERRED_RECEIPT_SECONDS = 15
+# 每隔几次冷场检查（约 15 秒一次）把会话状态写盘一次，重启后据此恢复冷场与定时。
+SESSION_STATE_SAVE_TICKS = 4
 
 
 # 冷却和每小时上限过后还能开口：挡住冷场时这段冷场先不评估，解除后再判断，不当作已评估。
@@ -133,6 +135,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         self.sessions = SessionStore(
             self.data_dir, log_limit=self.settings.decision_log_limit
         )
+        try:
+            restored = self.sessions.load_state()
+        except Exception:  # noqa: BLE001
+            logger.exception("恢复会话状态快照失败，本次从空白开始")
+            restored = 0
+        if restored:
+            logger.info("已恢复 %d 个会话的冷场计时与聊天缓冲。", restored)
         self._silence_task: asyncio.Task[None] | None = None
         self._post_tasks: set[asyncio.Task[None]] = set()
         self._proactive_tasks: set[asyncio.Task[None]] = set()
@@ -244,7 +253,14 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.sessions.flush_logs()
+        await self._save_session_state()
         logger.info("快速决策插件已卸载。")
+
+    async def _save_session_state(self) -> None:
+        try:
+            await asyncio.to_thread(self.sessions.save_state)
+        except Exception:  # noqa: BLE001
+            logger.exception("保存会话状态快照失败")
 
     # --- 消息监听与决策 ---
 
@@ -743,12 +759,17 @@ class QuickDecisionPlugin(Star, WebApiMixin):
     # --- 定时判断与冷场主动发言 ---
 
     async def _silence_loop(self) -> None:
+        ticks = 0
         while True:
             try:
                 await asyncio.sleep(15)
                 await self._release_stale_pipelines()
                 await self._check_timers()
                 await self._check_silence()
+                ticks += 1
+                if ticks % SESSION_STATE_SAVE_TICKS == 0:
+                    # 进程被强杀时最多丢这么久的会话状态；正常卸载时另外写一次。
+                    await self._save_session_state()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

@@ -536,6 +536,84 @@ async def _append_history(conv_mgr, umo: str, cid: str, original: list, added: l
         return True
 
 
+def _agent_model_settings(context, umo: str) -> tuple[list[str], int | None, int]:
+    """本会话主 Agent 的备用模型、请求重试次数和保留轮数（-1 为不截断）。
+
+    AstrBot 4.30 的配置在 ``agent.config``，4.29 在 ``agent_runner.config``；读不到时没有备用、不传重试、不截断。
+    """
+    getter = getattr(context, "get_config", None)
+    try:
+        config = getter(umo) if callable(getter) else None
+        root = (config.get("agent") or config.get("agent_runner") or {}) if config is not None else {}
+        runner = root.get("config") or {}
+        model = runner.get("model") or {}
+        compression = runner.get("compression") or {}
+    except Exception:  # noqa: BLE001
+        return [], None, -1
+    fallbacks = model.get("fallback_provider_ids") or []
+    fallbacks = [pid for pid in fallbacks if isinstance(pid, str) and pid] if isinstance(fallbacks, list) else []
+    retries = model.get("request_max_retries")
+    retries = max(1, retries) if isinstance(retries, int) and not isinstance(retries, bool) else None
+    max_turns = compression.get("max_turns", -1)
+    max_turns = max_turns if isinstance(max_turns, int) and not isinstance(max_turns, bool) and max_turns > 0 else -1
+    return fallbacks, retries, max_turns
+
+
+def _keep_recent_turns(contexts: list[dict], max_turns: int) -> list[dict]:
+    """像官方按轮截断那样只留最近 max_turns 轮（每轮从一条用户消息开始），system 消息保留在前。"""
+    if max_turns <= 0:
+        return contexts
+    system = [item for item in contexts if item.get("role") == "system"]
+    rest = [item for item in contexts if item.get("role") != "system"]
+    starts = [i for i, item in enumerate(rest) if item.get("role") == "user"]
+    if len(starts) <= max_turns:
+        return contexts
+    return [*system, *rest[starts[-max_turns]:]]
+
+
+def _accepts_retries(context, provider_id: str) -> bool:
+    getter = getattr(context, "get_provider_by_id", None)
+    try:
+        provider = getter(provider_id) if callable(getter) else None
+    except Exception:  # noqa: BLE001
+        return False
+    text_chat = getattr(provider, "text_chat", None)
+    if not callable(text_chat):
+        return False
+    try:
+        params = inspect.signature(text_chat).parameters
+    except (TypeError, ValueError):
+        return False
+    return "request_max_retries" in params
+
+
+async def _generate_with_fallbacks(context, umo: str, provider_id: str, *, interrupted=None, **kwargs):
+    """按主 Agent 的备用模型依次尝试：出错或返回空文本就换下一个，都不行时抛出最后一个错误或返回空结果。
+
+    请求重试次数沿用主 Agent 的设置（模型接口支持时）；冷场已被打破时不再换下一个。
+    """
+    fallbacks, retries, _ = _agent_model_settings(context, umo)
+    candidates = list(dict.fromkeys([provider_id, *fallbacks]))
+    last_error: Exception | None = None
+    response = None
+    for index, pid in enumerate(candidates):
+        if index and interrupted is not None and interrupted():
+            break
+        extra = {"request_max_retries": retries} if retries is not None and _accepts_retries(context, pid) else {}
+        try:
+            response = await context.llm_generate(chat_provider_id=pid, **kwargs, **extra)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            logger.warning("主动发言调用聊天模型 %s 失败：%s", pid, exc)
+            continue
+        if (getattr(response, "completion_text", None) or "").strip():
+            return response
+        logger.warning("聊天模型 %s 没有返回文本：%s", pid, umo)
+    if response is None and last_error is not None:
+        raise last_error
+    return response
+
+
 async def generate_text(
     context,
     *,
@@ -569,7 +647,9 @@ async def generate_text(
     system_prompt, begin_dialogs = await resolve_persona(context, umo, conversation, platform_name)
     history_raw = getattr(conversation, "history", None) if conversation else None
     # 官方主 Agent 把人格预设对话放在历史之前。
-    contexts = [*begin_dialogs, *_history_as_contexts(history_raw)]
+    # 主 Agent 设了保留轮数时同样截断历史，预设对话不计入。
+    _, _, max_turns = _agent_model_settings(context, umo)
+    contexts = [*begin_dialogs, *_keep_recent_turns(_history_as_contexts(history_raw), max_turns)]
     gcc = _group_chat_context(context) if group_context else None
     records, record_ids = await _peek_group_context(gcc, umo) if gcc is not None else ([], [])
     group_block = _format_group_history_block(records) if records else ""
@@ -581,8 +661,8 @@ async def generate_text(
     parts = _session_hint_parts(decision)
     if group_block:
         parts.insert(0, TextPart(text=group_block))
-    response = await context.llm_generate(
-        chat_provider_id=provider_id,
+    response = await _generate_with_fallbacks(
+        context, umo, provider_id, interrupted=interrupted,
         prompt=prompt,
         contexts=contexts or None,
         system_prompt=system_prompt or None,
