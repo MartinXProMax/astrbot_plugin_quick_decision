@@ -47,6 +47,7 @@ from .official_handoff import (
     is_official_pipeline_busy,
     make_official_llm_request,
     official_skip_reason,
+    proactive_llm_off_reason,
     release_official_pipeline,
     resolve_session_conversation,
     retarget_identifier,
@@ -93,6 +94,12 @@ PIPELINE_GRACE_SECONDS = 180
 PIPELINE_MAX_SECONDS = 1800
 # AstrBot 4.30 起官方 Agent 退出后，最终正文仍未送达时最多再等这么久，按最近一次回执收尾。
 DEFERRED_RECEIPT_SECONDS = 15
+
+
+# 冷却和每小时上限过后还能开口：挡住冷场时这段冷场先不评估，解除后再判断，不当作已评估。
+COOLDOWN_SKIP_REASON = "冷却中跳过"
+QUOTA_SKIP_REASON = "每小时主动发言上限已满，跳过判断"
+INTERRUPTED_SKIP_REASON = "冷场期间有人发言，放弃本次主动发言"
 
 
 def _log_text(value: str, limit: int = LOG_TEXT_LIMIT) -> str:
@@ -522,8 +529,12 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             return at_or_quoted, "private_passive"
         return at_or_quoted, "group_passive"
 
-    async def _self_generate_and_send(self, profile: SessionProfile, result: DecisionResult) -> None:
-        """冷场和定时发言没有入站事件，不经过官方 Agent，自行调用聊天模型生成并发送。"""
+    async def _self_generate_and_send(self, profile: SessionProfile, result: DecisionResult, *,
+                                      interrupted=None) -> None:
+        """冷场和定时发言没有入站事件，不经过官方 Agent，自行调用聊天模型生成并发送。
+
+        interrupted 在生成完成后、写入历史和发送之前调用；返回真时放弃本次发言（冷场期间有人说话）。
+        """
         settings = self.settings
         if settings.dry_run:
             return
@@ -532,9 +543,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         try:
             group_context = not profile.is_private and group_context_enabled(self._astrbot_config(profile.umo))
             text = await generate_text(self.context, umo=profile.umo, decision=result, platform_name=platform_name,
-                                       group_context=group_context)
+                                       group_context=group_context, interrupted=interrupted)
         except Exception:  # noqa: BLE001
             logger.exception("自行调用聊天模型生成回复失败")
+            return
+        if interrupted is not None and interrupted():
+            skip_tools(result, INTERRUPTED_SKIP_REASON, when="after_send")
+            logger.info("%s：%s", INTERRUPTED_SKIP_REASON, profile.umo)
             return
         if not text:
             logger.warning("聊天模型没有返回文本，取消发送：%s", profile.umo)
@@ -632,12 +647,18 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         if not scheduled and not settings.proactive_enabled(profile.is_private):
             return "冷场主动发言已关闭，跳过判断"
         if self.sessions.in_cooldown(profile.umo, settings.cooldown_seconds):
-            return "冷却中跳过"
+            return COOLDOWN_SKIP_REASON
         if not self.sessions.can_proactive(
             profile.umo, settings.hourly_proactive_limit(profile.is_private)
         ):
-            return "每小时主动发言上限已满，跳过判断"
+            return QUOTA_SKIP_REASON
         return None
+
+    async def _proactive_block_reason(self, settings, profile, scheduled) -> str | None:
+        """主动回合不能开口的原因：插件的开关、冷却和次数，以及 AstrBot 的 AI 能力总开关和会话 LLM 开关。"""
+        return self._proactive_skip_reason(settings, profile, scheduled) or await proactive_llm_off_reason(
+            self._astrbot_config(profile.umo), profile.umo
+        )
 
     def _record_bot_text(self, profile: SessionProfile, text: str) -> None:
         self.sessions.append_message(
@@ -811,6 +832,10 @@ class QuickDecisionPlugin(Star, WebApiMixin):
                 continue
             scene = _proactive_scene(profile.is_private)
             reason = self._proactive_skip_reason(settings, profile, False)
+            if reason in (COOLDOWN_SKIP_REASON, QUOTA_SKIP_REASON):
+                # 冷却或次数上限只是暂时挡住：这段冷场先不评估，解除后仍沉默就照常判断一次。
+                self._skip_result(settings, runtime, scene, "silence_elapsed", reason)
+                continue
             if reason and not has_on_match_actions(settings.decision_questions, scene, trigger_event="silence_elapsed"):
                 # 不能开口、也没有命中即执行的动作：本段冷场到此为止，不起回合，也不写跳过日志；
                 # 仍记为本会话最近一次决策，/decision status 能看到冷场被跳过。
@@ -844,7 +869,13 @@ class QuickDecisionPlugin(Star, WebApiMixin):
             self.sessions.mark_silence_evaluated(profile.umo)
         scene = _proactive_scene(profile.is_private)
         trigger_event = "timer_elapsed" if scheduled else "silence_elapsed"
-        limit_reason = self._proactive_skip_reason(settings, profile, scheduled)
+        # 冷场回合从这条消息起算；之后有人说话，这段冷场就已打破。
+        seen = runtime.seq
+
+        def interrupted() -> bool:
+            return not scheduled and runtime.has_user_messages_after(seen)
+
+        limit_reason = await self._proactive_block_reason(settings, profile, scheduled)
         messages = self.sessions.recent_messages(
             profile.umo, settings.context_message_limit
         )
@@ -872,18 +903,24 @@ class QuickDecisionPlugin(Star, WebApiMixin):
         runtime.last_decision = result
         if not settings.dry_run and not result.failed:
             await run_tools(self.context, umo=profile.umo, resolver=self.meme_adapter, decision=result, when="on_match")
-        # 判断期间开关、冷却或次数可能已变，按判断前的同一规则再看一次。
-        limited = self._proactive_skip_reason(settings, profile, scheduled) is not None
+        # 判断期间开关、冷却或次数可能已变，按判断前的同一规则再看一次；冷场期间有人说话也不再开口。
+        limited = await self._proactive_block_reason(settings, profile, scheduled)
+        if limited is None and interrupted():
+            limited = INTERRUPTED_SKIP_REASON
         if limited:
-            skip_tools(result, "主动发言已关闭、冷却中或已达次数上限", when="after_send")
-        await self._log_decision(profile, result)
-        if limited or result.failed or result.action != "proactive":
+            skip_tools(result, limited, when="after_send")
+        await self._log_decision(profile, result, timer_roots=timer_roots)
+        if result.failed or result.action != "proactive":
+            return
+        if limited:
+            logger.info("%s：%s", limited, profile.umo)
+            await self._finish_tool_log(result, limited)
             return
         if settings.dry_run:
             logger.info("试运行：主动判断为可以开口，但不会发送：%s", profile.umo)
             return
         try:
-            await self._self_generate_and_send(profile, result)
+            await self._self_generate_and_send(profile, result, interrupted=interrupted)
         finally:
             await self._finish_tool_log(result)
 

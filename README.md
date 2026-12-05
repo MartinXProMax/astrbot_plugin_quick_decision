@@ -255,7 +255,7 @@ cp -a astrbot_plugin_quick_decision /AstrBot/data/plugins/
 3. **主 Agent 接管与回复**：
    - 判定沉默（`none`）则拦截本次回复；
    - 判定发言（`reply`）则放行或通过 `event.request_llm` 接入 AstrBot 官方主 Agent 生成回复，并在 `on_llm_request`、`on_llm_response`、`on_decorating_result` 与 `after_message_sent` 生命周期钩子中完成上下文注入、分段回复兼容与独立表情包补发。
-   - 沉默超时后，由后台定时器触发冷场主动发言流程并受每小时上限与冷却时间约束。
+   - 沉默超时后，由后台定时器触发冷场主动发言流程并受每小时上限与冷却时间约束：冷却中或已达上限时先不评估，解除后仍沉默再判断一次。判断或生成期间有人发言时放弃这次冷场发言，不发送也不写入官方历史。AstrBot 关闭了 AI 能力或本会话的 LLM 时，冷场和定时发言都不开口。
 
 ## 📁 项目结构
 

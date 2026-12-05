@@ -102,6 +102,29 @@ async def _session_llm_enabled(event) -> bool:
         return True
 
 
+async def proactive_llm_off_reason(config, umo: str) -> str | None:
+    """冷场和定时发言自行调用聊天模型前，按被动回复的同一组开关判断本会话能否用模型；None 表示可以。
+
+    AstrBot 4.30 起会话的「关闭 LLM」迁到会话配置覆盖项 ``provider_settings.enable``，``get_config(umo)`` 已带上；
+    4.29 还要另查 ``SessionServiceManager`` 的会话开关。两者都读不到时按开启处理。
+    """
+    if config is not None and not (config.get("provider_settings") or {}).get("enable", True):
+        return "AstrBot 未启用 AI 能力，跳过主动发言"
+    try:
+        from astrbot.core.star.session_llm_manager import SessionServiceManager
+    except Exception:  # noqa: BLE001
+        return None
+    check = getattr(SessionServiceManager, "is_llm_enabled_for_session", None)
+    if not callable(check):
+        return None
+    try:
+        enabled = await check(umo)
+    except Exception:  # noqa: BLE001
+        logger.debug("读取会话 LLM 开关失败，按开启处理：%s", umo, exc_info=True)
+        return None
+    return None if enabled else "本会话已关闭 LLM，跳过主动发言"
+
+
 async def official_skip_reason(event, config, *, default_agent: bool) -> str | None:
     """预判官方 Agent 不会处理本事件的原因；None 表示会处理。对应 AstrBot 4.29.4。
 

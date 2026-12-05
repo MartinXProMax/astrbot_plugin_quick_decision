@@ -543,11 +543,14 @@ async def generate_text(
     decision: DecisionResult,
     platform_name: str = "",
     group_context: bool = False,
+    interrupted=None,
 ) -> str:
     """生成冷场或定时发言：尽量沿用官方会话历史和人格，但不把这些内容传给判断模型。
 
     group_context 为 True（群聊且开启了「群聊上下文感知」）时，像官方请求一样带上上次回复之后暂存的群聊，
     并随发言写进历史、从暂存中清掉；否则下一次官方请求会把发言之前的群聊当作发言之后的注入。
+
+    interrupted 在模型返回后、写入历史前调用；返回真时不写历史、不清暂存，返回空串，调用方放弃发送。
     """
     provider_id = await context.get_current_chat_provider_id(umo)
     conv_mgr = context.conversation_manager
@@ -586,6 +589,8 @@ async def generate_text(
         extra_user_content_parts=parts,
     )
     text = (getattr(response, "completion_text", None) or "").strip()
+    if interrupted is not None and interrupted():
+        return ""
     if text and curr_cid:
         try:
             # 以原始历史为底追加，保留官方的工具调用轮次；用过滤后的 contexts 写回会把
